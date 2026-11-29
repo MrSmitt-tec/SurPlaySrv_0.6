@@ -1,0 +1,15 @@
+version          = 10
+type             = 8F
+data[0]          = 00   #seq_number
+data[1]          = 00   #conform e-mail (0 - yes\1 - no)
+data[2]          = 0A   #name length
+data[3]          = 54   #T    - name
+data[4]          = 65   #e
+data[5]          = 73   #s
+data[6]          = 74   #t
+data[7]          = 50   #P
+data[8]          = 6C   #l
+data[9]          = 61   #a
+data[10]         = 79   #y
+data[11]         = 65   #e
+data[12]         = 72   #r

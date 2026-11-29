@@ -1,0 +1,4 @@
+version          = 10
+type             = B0
+data[0]          = 06   #sub_type (0x06 = переключение в 0x7F)
+data[1]          = 06

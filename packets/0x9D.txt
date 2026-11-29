@@ -1,0 +1,16 @@
+version          = 10
+type             = 9D
+data[0]          = 04   #seq_number
+data[1]          = FF   #unknown
+data[2]          = FF   #unknown
+data[3]          = FF   #unknown
+data[4]          = FF   #unknown
+data[5]          = FF   #unknown
+data[6]          = FF   #unknown
+data[7]          = FF   #unknown
+data[8]          = FF   #unknown
+data[9]          = FF   #unknown
+data[10]         = FF   #unknown
+data[11]         = FF   #unknown
+data[12]         = FF   #unknown
+data[13]         = FF   #unknown
