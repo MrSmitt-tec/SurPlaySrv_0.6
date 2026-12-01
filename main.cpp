@@ -26,6 +26,10 @@
 #include "ProfileInventory.h"
 #include "PacketB3Builder.h"
 #include "GameServer.h"
+#include "ShootingRange.h"
+#include "Workshop60.h"
+#include "Craft45.h"
+#include "Shop.h"
 
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "crypt32.lib")
@@ -161,6 +165,9 @@ struct Session {
     uint8_t last_order_id = 0;
     std::string player_name = "TestPlayer";
 
+    bool  in_local_match = false;      // тир/локальный матч запущен
+    DWORD local_match_start = 0;
+
     ProfileBuilder profile;
 };
 
@@ -176,6 +183,7 @@ void SendPacket(SOCKET s, BYTE t, const std::vector<BYTE>& d);
 uint64_t MakeKey(const sockaddr_in& a);
 void DumpHex(const uint8_t* data, size_t size);
 void BuildUDPHeader(Session* s, uint8_t* pkt, uint8_t type, uint16_t remote_seq);
+void SendQueueState(Session* s, SOCKET u, uint8_t state);
 void SendUDP_ACK(Session* s, SOCKET u, uint16_t ackSeq);
 void SendFromConfig(Session* s, SOCKET u, uint8_t type, const char* name);
 void SendItems(Session* s, SOCKET u);
@@ -358,6 +366,62 @@ void Send83(Session* s, SOCKET u, const std::vector<uint8_t>& payload) {
     PrintTime(); printf("[UDP >>>] 0x83: oid=%d, sub='%c', size=%zu\n", oid, payload[0], pkt.size());
 }
 
+static const uint8_t SHOP_FACTION = 1;   // 1..4 — попробуй разные
+
+void SendGate9D(Session* s, SOCKET u, uint8_t faction) {
+    const PacketTemplate* t = g_loader.Get(0x9D);
+    if (!t) { SendFromConfig(s, u, 0x9D, "Settings"); return; }
+
+    std::vector<uint8_t> data = t->data;          // копия РАБОЧЕГО шаблона
+    printf("[9D] template (%zu bytes): ", data.size());
+    for (auto b : data) printf("%02X ", b);
+    printf("\n");
+
+    // data[0]=oid, body: a[1], flags[2..5], g[6..9], faction[10], h[11..12]
+    if (data.size() > 10) {
+        printf("[9D] faction byte at [10]: %02X -> %02X\n", data[10], faction);
+        data[10] = faction;
+    }
+
+    std::vector<uint8_t> pkt(4 + data.size());
+    BuildUDPHeader(s, pkt.data(), 0x9D, (uint16_t)s->last_seq);
+    memcpy(&pkt[4], data.data(), data.size());
+    if (pkt[4] > s->last_order_id) s->last_order_id = pkt[4];
+    sendto(u, (char*)pkt.data(), (int)pkt.size(), 0,
+           (sockaddr*)&s->client_addr, sizeof(s->client_addr));
+    PrintTime(); printf("[UDP >>>] 0x9D (patched): oid=%d, size=%zu\n", pkt[4], pkt.size());
+}
+
+void SendRaw(Session* s, SOCKET u, uint8_t type, const std::vector<uint8_t>& body){
+    uint8_t oid = ++s->last_order_id;
+    std::vector<uint8_t> pkt(4+1+body.size());
+    BuildUDPHeader(s, pkt.data(), type, (uint16_t)s->last_seq);
+    pkt[4]=oid; memcpy(&pkt[5], body.data(), body.size());
+    sendto(u,(char*)pkt.data(),(int)pkt.size(),0,(sockaddr*)&s->client_addr,sizeof(s->client_addr));
+    PrintTime(); printf("[UDP >>>] 0x%02X: oid=%d, size=%zu\n", type, oid, pkt.size());
+    char tag[32]; sprintf(tag,"0x%02X body",type); ShopDump(tag, body);   // ← HEX
+}
+
+void SendShopData(Session* s, SOCKET u){
+    { std::vector<uint8_t> m{0x0F}; SendRaw(s,u,0x96,m); }
+    SendRaw(s,u,0x8E, ShopFactions8E(g_activeFaction));   // 0 → кнопка «Вступить» видна
+    SendRaw(s,u,0x92, ShopFactions92(g_activeFaction));
+    SendRaw(s,u,0x8A, ShopPrices8A(g_itemTypes));
+    SendRaw(s,u,0x8D, ShopService8D());
+    { std::vector<uint8_t> z{0x00}; SendRaw(s,u,0xA4,z); } // снять «limited access»
+}
+
+void SendQueueState(Session* s, SOCKET u, uint8_t state) {
+    std::vector<uint8_t> pkt(6);
+    BuildUDPHeader(s, pkt.data(), 0x85, (uint16_t)s->last_seq);
+    pkt[4] = ++s->last_order_id;
+    pkt[5] = state;
+    sendto(u, (char*)pkt.data(), (int)pkt.size(), 0,
+           (sockaddr*)&s->client_addr, sizeof(s->client_addr));
+    PrintTime(); printf("[UDP >>>] QueueState 0x85: oid=%d, state=%d\n", pkt[4], state);
+}
+
+
 // ИСПРАВЛЕННАЯ ФУНКЦИЯ ОТПРАВКИ B3
 void SendB3(Session* s, SOCKET u, uint16_t dictId) {
     uint32_t weaponInstId = 0;
@@ -414,7 +478,7 @@ void SendNextLobbyPacket(Session* s, SOCKET u) {
         case 3: SendProfile(s, u); break;
         case 4: SendFromConfig(s, u, 0x8B, "Prices"); break;
         case 5: SendFromConfig(s, u, 0x9D, "Settings"); break;
-        case 6: SendFromConfig(s, u, 0x8C, "Progress"); break;
+        case 6: SendFromConfig(s, u, 0x8C, "Progress"); SendShopData(s, u); break;
         case 7: SendFromConfig(s, u, 0x85, "State"); break;
         case 8: SendFromConfig(s, u, 0xB0, "Finalize"); break;
         case 9:
@@ -579,122 +643,63 @@ void RefreshInventory(Session* s, SOCKET u) {
 }
 
 void HandleWorkshop45(Session* s, SOCKET u, const Packet45Data& d) {
-    uint16_t dictId = g_profile.GetDictByInst(d.instId);
-    uint8_t itemType = g_itemTypes.count(dictId) ? g_itemTypes[dictId] : 0;
-    bool success = (d.payType == 0xFF) || ((rand() % 100) < 50);
+    uint16_t dict = g_profile.GetDictByInst(d.instId);
+    uint8_t type = g_itemTypes.count(dict)?g_itemTypes[dict]:0;
+    ProfileItem* it=nullptr;
+    for(auto&x:g_profile.GetItems()) if(x.id_inst==d.instId){it=&x;break;}
+    if(!it) return;
+    bool gold = (d.payType==0xFF);
 
-    switch (d.action) {
-        case 0x07: {
-            PrintTime(); 
-            printf("[UDP] CRAFT: instId=0x%08X, payType=0x%02X, success=%d\n",
-                   d.instId, d.payType, success);
-            
-            if (success) {
-                auto mods = g_modGen.Generate(itemType, 3);
-                if (mods.size() == 3) {
-                    g_pendingModifiers[d.instId] = mods;
-                    Send83(s, u, Packet83Builder::CraftOptions(d.instId, mods));
-                    return;
-                }
-            }
-            ProfileItem* weapon = nullptr;
-            for (auto& item : g_profile.GetItems()) {
-                if (item.id_inst == d.instId) {
-                    weapon = &item;
-                    break;
-                }
-            }
-            
-            std::vector<uint16_t> existingBuffs;
-            if (weapon) {
-                if (weapon->id_mod_1 != 0) existingBuffs.push_back(weapon->id_mod_1 & 0xFFFF);
-                if (weapon->id_mod_2 != 0) existingBuffs.push_back(weapon->id_mod_2 & 0xFFFF);
-                if (weapon->id_mod_3 != 0) existingBuffs.push_back(weapon->id_mod_3 & 0xFFFF);
-            }
-            
-            auto mods = g_modGen.Generate(itemType, 3, existingBuffs);
-            if (mods.size() == 3) {
-                g_pendingModifiers[d.instId] = mods;
-                Send83(s, u, Packet83Builder::CraftOptions(d.instId, mods));
-                return;
-            }
-            break;
+    if(d.action==0x07){                       // CRAFT
+        std::vector<uint16_t> ex{ (uint16_t)(it->id_mod_1&0xFFFF),(uint16_t)(it->id_mod_2&0xFFFF),(uint16_t)(it->id_mod_3&0xFFFF) };
+        auto offer = g_modGen.Generate(type,3,ex);
+        std::sort(offer.begin(), offer.end(), [](uint32_t a, uint32_t b){
+            uint16_t ga=a&0xFFFF, gb=b&0xFFFF;
+            if(ga!=gb) return ga<gb;
+            return (a>>16)<(b>>16);
+        });
+        bool ok = gold || (rand()%100<50);
+        if(offer.empty()){ Send83(s,u,R_Craft(2,d.instId,{})); return; }
+        if(!ok){ Send83(s,u,R_Craft(0,d.instId,{})); return; }
+        g_craftOffer[d.instId]={offer,0,gold};
+        Send83(s,u,R_Craft(1,d.instId,offer));
+    }
+    else if(d.action==0x08){                  // CRAFT PICK
+        auto o=g_craftOffer.find(d.instId);
+        if(o==g_craftOffer.end()||d.choice>=o->second.rows.size()){ Send83(s,u,R_Craft(2,d.instId,{})); return; }
+        uint32_t nm=o->second.rows[d.choice]; g_craftOffer.erase(o);
+        if(AddModToFreeSlot(d.instId,nm)){ Send83(s,u,R_CraftDone(d.instId,0,nm)); RefreshInventory(s,u); }
+    }
+    else if(d.action==0x05){                  // REROLL
+        uint16_t cur = d.oldMod & 0xFFFF;
+        std::vector<uint16_t> other;
+        for(uint32_t m : {it->id_mod_1, it->id_mod_2, it->id_mod_3})
+            if((m & 0xFFFF) != cur && (m & 0xFFFF)) other.push_back(m & 0xFFFF);
+
+        auto rows = g_modGen.GenerateRerollOptions(type, cur, 3, other);
+
+        if(rows.empty()){                     // отказ: старая пара трижды
+            g_rerollOffer.erase(d.instId);
+            Send83(s, u, R_Reroll(d.instId, {d.oldMod, d.oldMod, d.oldMod}));
+            return;
         }
 
-        case 0x08: {
-            auto it = g_pendingModifiers.find(d.instId);
-            if (it == g_pendingModifiers.end() || d.choice >= it->second.size()) {
-                PrintTime(); 
-                printf("[UDP] ERROR: no pending craft options\n");
-                return;
-            }
-            uint32_t newMod = it->second[d.choice];
-            g_pendingModifiers.erase(it);
+        while(rows.size() < 3) rows.push_back(d.oldMod);   // добиваем до 3
 
-            PrintTime(); 
-            printf("[UDP] CRAFT APPLY: mod=0x%08X\n", newMod);
-            
-            if (AddModToFreeSlot(d.instId, newMod)) {
-                Send83(s, u, Packet83Builder::ApplyModifier(d.instId, newMod));
-                RefreshInventory(s, u);
-            }
-            break;
+        g_rerollOffer[d.instId] = {rows, d.oldMod, gold};  // ← ВОТ ЭТО БЫЛО ПОТЕРЯНО
+        Send83(s, u, R_Reroll(d.instId, rows));            // ← И ЭТО
+    }
+    else if(d.action==0x06){                  // REROLL PICK
+        auto o=g_rerollOffer.find(d.instId);
+        uint32_t keep=d.oldMod;
+        bool changed=false;
+        if(o!=g_rerollOffer.end() && d.choice<o->second.rows.size()){
+            uint32_t nm=o->second.rows[d.choice];
+            if(ReplaceMod(d.instId,d.oldMod,nm)){ keep=nm; changed=true; }
+            g_rerollOffer.erase(o);
         }
-
-        case 0x05: { // РЕРОЛЛ модификатора
-            uint16_t currentBuff = d.oldMod & 0xFFFF;
-            
-            // Получаем buff из ДРУГИХ слотов (кроме текущего)
-            ProfileItem* weapon = nullptr;
-            for (auto& item : g_profile.GetItems()) {
-                if (item.id_inst == d.instId) {
-                    weapon = &item;
-                    break;
-                }
-            }
-            
-            std::vector<uint16_t> otherBuffs;
-            if (weapon) {
-                uint16_t mod1 = weapon->id_mod_1 & 0xFFFF;
-                uint16_t mod2 = weapon->id_mod_2 & 0xFFFF;
-                uint16_t mod3 = weapon->id_mod_3 & 0xFFFF;
-                
-                // Добавляем только те, что НЕ равны currentBuff
-                if (mod1 != 0 && mod1 != currentBuff) otherBuffs.push_back(mod1);
-                if (mod2 != 0 && mod2 != currentBuff) otherBuffs.push_back(mod2);
-                if (mod3 != 0 && mod3 != currentBuff) otherBuffs.push_back(mod3);
-            }
-            
-            auto mods = g_modGen.GenerateRerollOptions(itemType, currentBuff, 3, otherBuffs);
-            if (mods.size() == 3) {
-                g_pendingModifiers[d.instId] = mods;
-                g_pendingReroll[d.instId] = d.oldMod;
-                Send83(s, u, Packet83Builder::RerollOptions(d.instId, mods));
-                return;
-            }
-            break;
-        }
-
-        case 0x06: {  // ← Фигурные скобки!
-            auto it = g_pendingModifiers.find(d.instId);
-            if (it == g_pendingModifiers.end() || d.choice >= it->second.size()) {
-                PrintTime(); 
-                printf("[UDP] ERROR: no pending reroll options (choice=%u)\n", d.choice);
-                return;
-            }
-            uint32_t newMod = it->second[d.choice];
-            g_pendingModifiers.erase(it);
-            g_pendingReroll.erase(d.instId);
-
-            PrintTime(); 
-            printf("[UDP] REROLL APPLY: old=0x%08X -> new=0x%08X\n", d.oldMod, newMod);
-            
-            if (ReplaceMod(d.instId, d.oldMod, newMod)) {
-                Send83(s, u, Packet83Builder::ApplyModifier(d.instId, newMod));
-                RefreshInventory(s, u);
-            }
-            break;
-        }
+        Send83(s,u,R_RerollDone(d.instId,d.oldMod,keep));  // СНАЧАЛА ответ
+        if(changed) RefreshInventory(s,u);                 // потом записи
     }
 }
 
@@ -761,7 +766,58 @@ void HandleUDP(SOCKET u, BYTE* buf, int len, sockaddr_in& from, int fl) {
         }
         return;
     }
-    
+
+    if (type == 0x46) {
+        SendUDP_ACK(s, u, seq);
+        if (len < 6) return;
+        uint8_t sub = buf[5];
+
+        if (sub == 0x01 && len >= 14) {                 // ПРОДАЖА
+            uint32_t item = *(uint32_t*)(buf+6);
+            uint32_t amount = *(uint32_t*)(buf+10);
+            PrintTime(); printf("[SHOP] SELL item=0x%08X amount=%u\n", item, amount);
+            if (ShopSell(g_profile.GetItems(), item, amount)) {
+                g_profile.Save();
+                Send83(s, u, ShopSellReply(item, amount));
+                RefreshInventory(s, u);
+                SendProfile(s, u);
+            }
+            return;
+        }
+
+        if (sub == 0x00 && len >= 18) {                 // ПОКУПКА
+            uint16_t dict = *(uint16_t*)(buf+6);
+            uint32_t count = *(uint32_t*)(buf+8);
+            uint8_t  slot  = buf[12];
+            uint8_t  type  = g_itemTypes.count(dict) ? g_itemTypes[dict] : 0;
+            PrintTime(); printf("[SHOP] BUY dict=0x%04X count=%u slot=%d\n", dict, count, slot);
+            auto created = ShopBuy(g_profile.GetItems(), dict, type, g_items89.default_weapon_mods);
+            g_profile.Save();
+            Send83(s, u, ShopBuyReply(created, g_profile.GetItems()));
+            RefreshInventory(s, u);
+            if (slot < 23 && !created.empty()) {
+                s->profile.EquipItem(dict, slot, created[0].id_inst);
+                SendProfile(s, u);
+            }
+            return;
+        }
+        return;
+    }
+
+    if (type == 0x4A) {
+        SendUDP_ACK(s, u, seq);
+        if (len >= 7 && buf[5] == 0x00) {
+            uint8_t f = buf[6];
+            PrintTime(); printf("[FACTION] 4A 00 set faction = %d\n", f);
+            if (f >= 1 && f <= 4) {
+                g_activeFaction = f;
+                SendRaw(s, u, 0x8E, ShopFactions8E(f));      // ответ на 4A 00 — это 8E
+                SendRaw(s, u, 0x92, ShopFactions92(f));
+            }
+        }
+        return;
+    }
+
     // --- ОБРАБОТКА 0x4F (Match Connection) ---
     if (type == 0x4F) {
         SendUDP_ACK(s, u, seq);
@@ -778,52 +834,37 @@ void HandleUDP(SOCKET u, BYTE* buf, int len, sockaddr_in& from, int fl) {
     }
 
     // --- ОБРАБОТКА 0x5B (ТИР) ---
+        // --- ОБРАБОТКА 0x5B (ТИР / Training / Tutorial) ---
     if (type == 0x5B) {
         SendUDP_ACK(s, u, seq);
-        if (len >= 10) {
-            uint32_t weaponInstId = *(uint32_t*)(buf + 6);
-            PrintTime(); printf("[UDP] 0x5B request, weapon=0x%08X\n", weaponInstId);
-            PrintTime(); printf("[UDP] 0x5B hex dump (len=%d):\n", len);
-            for (int i = 0; i < len; i++) {
-                printf("%02X ", buf[i]);
-                if ((i + 1) % 16 == 0) printf("\n");
-            }
-            printf("\n");
+        if (len < 6) return;
 
-            // Формируем тело пакета
-            auto payload = Packet82Builder::ConnectToGameServer("127.0.0.1", 65002, 0, 29, 0xFFFFFFFF);
+        uint8_t sub = buf[5];
+        PrintTime(); printf("[UDP] 0x5B sub=%d, len=%d\n", sub, len);
 
-            // OID (порядок обработки)
-            uint8_t oid = s->last_order_id + 1;
-            s->last_order_id = oid;
+        if (sub == 0x03) {                       // ТИР -> ЛОКАЛЬНЫЙ матч
+            uint32_t weaponInstId = 0;
+            if (len >= 10) memcpy(&weaponInstId, buf + 6, 4);
+            PrintTime(); printf("[SR] range request, weapon=0x%08X\n", weaponInstId);
 
-            // Собираем полный пакет
-            std::vector<uint8_t> packet(4 + 1 + payload.size());
-            BuildUDPHeader(s, packet.data(), 0x82, (uint16_t)s->last_seq);
-            packet[4] = oid;
-            memcpy(&packet[5], payload.data(), payload.size());
-
-            // Извлекаем значения для игрового сервера
-            uint8_t hdr0 = packet[0];
-            uint8_t hdr1 = packet[1];
-            uint8_t hdr2 = packet[2];
-            uint8_t oid_val = packet[4];
-
-            static bool spawned = false;
-            if (!spawned) {
-                SpawnGameServer(65002, hdr0, hdr1, hdr2, oid_val);
-                spawned = true;
-                Sleep(500);
+            std::vector<uint8_t> payload;
+            if (!SR_Make83Payload(buf, len, payload)) {
+                PrintTime(); printf("[SR] ERROR: bad 5B weapon record\n");
+                return;
             }
 
-            PrintTime(); printf("[UDP >>>] 0x82 hex (%zu bytes): ", packet.size());
-            for (size_t i = 0; i < packet.size(); i++) printf("%02X ", packet[i]);
-            printf("\n");
+            SendQueueState(s, u, 2);             // 85 02 (queue state 2)
+            Send83(s, u, payload);               // 83 5B 03 [size][LZMA2 options]
 
-            sendto(u, (char*)packet.data(), (int)packet.size(), 0,
-                (sockaddr*)&s->client_addr, sizeof(s->client_addr));
-            PrintTime(); printf("[UDP >>>] 0x82: connect_to_game_server 127.0.0.1:65002 oid=%d match_id=0\n", oid_val);
+            s->in_local_match = true;
+            s->local_match_start = GetTickCount();
+            PrintTime(); printf("[SR] LOCAL range started (payload=%zu bytes). Game server NOT needed.\n",
+                                payload.size());
+            return;
         }
+
+        // sub 01 (training) / 02 (tutorial) — пока не реализованы
+        PrintTime(); printf("[UDP] 0x5B sub=%d not implemented yet\n", sub);
         return;
     }
 
@@ -895,7 +936,14 @@ void HandleUDP(SOCKET u, BYTE* buf, int len, sockaddr_in& from, int fl) {
                                 dictId, weaponInstId, opCount, len);
             
             // Применяем изменения к профилю
-            g_itemsB3.ApplyOperations(buf, len, g_profile.GetItems());
+            uint32_t wuid; uint16_t wdict; std::vector<WSAction> acts;
+            if (ParseWorkshop60(buf, len, wuid, wdict, acts)) {
+                ApplyWorkshop60(g_profile.GetItems(), wuid, wdict, acts);
+                g_profile.Save();
+                printf("[WS60] applied %zu actions on weapon 0x%08X\n", acts.size(), wuid);
+            } else {
+                printf("[WS60] parse failed\n");
+            }
             
             // Сохраняем обновлённый профиль в CSV
             g_profile.Save();
@@ -1020,9 +1068,19 @@ void HandleUDP(SOCKET u, BYTE* buf, int len, sockaddr_in& from, int fl) {
     }
 
     if (type == 0x53) {
-        PrintTime(); printf("[UDP] System Info -> lobby start\n");
         s->waiting_for_53 = false;
-        if (!s->lobby_initialized) { s->lobby_step = 1; SendNextLobbyPacket(s, u); }
+        if (!s->lobby_initialized) {
+            PrintTime(); printf("[UDP] System Info -> lobby start\n");
+            s->lobby_step = 1;
+            SendNextLobbyPacket(s, u);
+        }
+        else if (s->in_local_match &&
+                 GetTickCount() - s->local_match_start > 3000) {
+            // первый 53-flush после старта = выход из тира
+            s->in_local_match = false;
+            SendQueueState(s, u, 0);             // 85 00 -> кнопка Play снова активна
+            PrintTime(); printf("[SR] range left -> queue state 0\n");
+        }
         return;
     }
 
