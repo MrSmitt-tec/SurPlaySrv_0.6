@@ -1,2 +1,2 @@
-id;name;clan;clan-tag;face;silver;gold;detail;tokens;skills_points
-1;TestPlayer;;;0;100;100;100;100;0
+id;name;clan;clan-tag;face;silver;gold;detail;tokens;skills_points;fraction
+1;TestPlayer;;;0;100000000;100000000;100;100;0;1
