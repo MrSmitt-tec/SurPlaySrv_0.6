@@ -10,15 +10,20 @@
 #include <unordered_map>
 #include <filesystem>
 #include <algorithm>
+#include <set>
 #include "lzma.h"
 #include "PacketB3Builder.h"
 #include "ProfileInventory.h"
+#include "ItemWire.h"
 
 class Packet89Builder {
 public:
     using SlotMod = ::SlotMod;
+
     std::unordered_map<uint16_t, uint32_t> dict_to_inst;
     std::vector<uint8_t> compressed;
+    std::set<uint32_t> hide_insts;   // дефолтные модули — не показываем плиткой
+
     uint32_t item_count = 0;
     uint32_t uncompressed_size = 0;
     bool ready = false;
@@ -149,74 +154,45 @@ public:
     }
 
     // ===== ГЛАВНОЕ: сборка 89 из профиля (исправленный owner/bound/c) =====
-    bool BuildPacketBodyFromProfile(const std::vector<ProfileItem>& profile_items) {
-        // moduleInst -> оружие, на котором он стоит
-        std::unordered_map<uint32_t, const ProfileItem*> installedOn;
-        for (const auto& w : profile_items)
-            for (const auto& att : w.attachments)
-                installedOn[att.second] = &w;
-
-        std::vector<uint8_t> raw; raw.reserve(profile_items.size()*128);
-
-        for (const auto& p : profile_items) {
-            if (p.id_dict == 0) continue;
-
-            // OWNER (u32) = inst оружия, если модуль установлен; иначе 0
-            uint32_t ownerInst = 0;
-            auto io = installedOn.find(p.id_inst);
-            if (io != installedOn.end()) ownerInst = io->second->id_inst;
-
-            // BOUND (u16) = dict привязки (id_owner), 0 = не привязан
-            uint16_t bound = p.id_owner;
-
-            // c (u32): стековые -> count, иначе -> dict
-            bool isStack = (p.id_qty != 0 && p.id_qty != 0xFFFFFFFF);
-            uint32_t c = isStack ? p.id_qty : (uint32_t)p.id_dict;
-
-            Put32(raw, p.id_inst);   // [0..3]
-            Put32(raw, ownerInst);   // [4..7]  OWNER = inst оружия
-            Put16(raw, bound);       // [8..9]  BOUND = dict привязки
-            Put16(raw, p.id_dict);   // [10..11]
-            Put32(raw, c);           // [12..15]
-
-            // n1: модификаторы
-            auto mods = CollectMods(p);
-            raw.push_back((uint8_t)mods.size());
-            for (uint32_t m : mods) Put32(raw, m);
-            // n2, n3
-            raw.push_back(0x00);
-            raw.push_back(0x00);
-
-            // n4: привязки оружия
-            raw.push_back((uint8_t)p.attachments.size());
-            for (const auto& att : p.attachments) {
-                uint32_t att_inst = att.second;
-                const ProfileItem* mod = nullptr;
-                for (const auto& o : profile_items) if (o.id_inst == att_inst) { mod = &o; break; }
-                uint16_t att_dict = mod ? mod->id_dict : 0;
-                Put16(raw, att_dict);
-                Put32(raw, att_inst);
-                Put32(raw, 0);
-                uint8_t slen = (uint8_t)att.first.size();
-                raw.push_back(slen);
-                for (uint8_t k=0;k<slen;k++) raw.push_back((uint8_t)att.first[k]);
-                // модификаторы модуля (чтобы rarity/статы доходили до матча)
-                auto mm = mod ? CollectMods(*mod) : std::vector<uint32_t>{};
-                raw.push_back((uint8_t)mm.size());
-                for (uint32_t m : mm) Put32(raw, m);
-            }
+        // ===== ГЛАВНОЕ: сборка 89 из профиля =====
+    bool BuildPacketBodyFromProfile(const std::vector<ProfileItem>& items) {
+        // отправляем ВСЕ предметы, включая прикреплённые модули:
+        // клиенту они нужны в инвентаре для лукапа в мастерской
+        // (sub_20028C7F0 ищет предмет по inst, иначе fill_item_craft_data не сработает)
+        IW w;
+        uint32_t shown = 0, hidden = 0;
+        for (const auto& it : items) {
+            if (hide_insts.count(it.id_inst)) { ++hidden; continue; }
+            WriteItemRecord(w, it, items);
+            ++shown;
         }
 
+        const auto& raw = w.b;
         uncompressed_size = (uint32_t)raw.size();
-        item_count = (uint32_t)profile_items.size();
-        printf("[89] BuildPacketBodyFromProfile: items=%u, raw=%u\n", item_count, uncompressed_size);
+        printf("[89] items=%u (total=%zu, hidden_defaults=%u), raw=%zu\n",
+               shown, items.size(), hidden, raw.size());
 
-        std::ofstream f_raw("cache/89_TestPlayer_raw.bin", std::ios::binary);
-        if (f_raw.is_open()) { f_raw.write((char*)&item_count,4); f_raw.write((char*)&uncompressed_size,4);
-            f_raw.write((char*)raw.data(), uncompressed_size); f_raw.close(); }
+        // LZMA2, словарь 512 KiB
+        lzma_options_lzma opt;
+        if (lzma_lzma_preset(&opt, 6)) return false;
+        opt.dict_size = 1u << 19;
 
-        if (!CompressLZMA2(raw, compressed)) return false;
-        ready = true; return true;
+        lzma_filter f[2] = { {LZMA_FILTER_LZMA2, &opt}, {LZMA_VLI_UNKNOWN, NULL} };
+        lzma_stream s = LZMA_STREAM_INIT;
+        if (lzma_raw_encoder(&s, f) != LZMA_OK) return false;
+
+        std::vector<uint8_t> blob(raw.size() * 2 + 1024);
+        s.next_in  = raw.data();  s.avail_in  = raw.size();
+        s.next_out = blob.data(); s.avail_out = blob.size();
+        lzma_ret r = lzma_code(&s, LZMA_FINISH);
+        blob.resize(blob.size() - s.avail_out);
+        lzma_end(&s);
+        if (r != LZMA_STREAM_END) { printf("[89] lzma2 failed\n"); return false; }
+
+        compressed = blob;
+        item_count = shown;
+        ready      = true;
+        return true;
     }
 
     // ===== legacy-путь (CachedItem) — оставлен для совместимости =====

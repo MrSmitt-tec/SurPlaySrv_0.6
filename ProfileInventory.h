@@ -5,8 +5,11 @@
 #include <sstream>
 #include <filesystem>
 #include <cstdint>
+#include <iomanip>
+#include <cstdio>
 #include <unordered_map>
 #include "ModuleGenerator.h" // Подключаем наш генератор модулей
+#include "ProfileJson.h"
 
 // Структура, точно соответствующая твоей CSV базе
 struct ProfileItem {
@@ -112,8 +115,21 @@ public:
         return (block << 8) | offset;
     }
 
+    std::string GetJSONPath() const {
+        std::string p = GetCSVPath();
+        size_t dot = p.find_last_of('.');
+        if (dot != std::string::npos) p = p.substr(0, dot);
+        return p + ".json";
+    }
+
     // Загрузка из CSV
     bool Load() {
+        uint32_t idx = 0;
+        if (pjson::Load(GetJSONPath(), items, idx)) {
+            item_index = idx;
+            return true;                 // было return;
+        }
+        
         items.clear();
         printf("[PROFILE] Loading from: %s\n", csv_path.c_str());
 
@@ -245,6 +261,7 @@ public:
 
     // Сохранение в CSV
     bool Save() const {
+        pjson::Save(GetJSONPath(), items, item_index);
         std::ofstream f(csv_path, std::ios::trunc);
         if (!f.is_open()) {
             printf("[PROFILE] ERROR: Cannot open %s for writing\n", csv_path.c_str());
@@ -368,7 +385,7 @@ public:
             ProfileItem mod;
             mod.id_inst = GenerateInstId();
             mod.id_qty = 0xFFFFFFFF;
-            mod.id_owner = (uint16_t)(weapon_inst & 0x0000);  // ← ИСПРАВЛЕНО: instId оружия
+            mod.id_owner = 0;  // ← ИСПРАВЛЕНО: instId оружия
             mod.id_dict = bind.dict;
             mod.id_camodict = bind.dict;
             mod.unk_14 = 0x00; mod.unk_15 = 0x00;
@@ -393,6 +410,7 @@ public:
     }
 
     std::vector<ProfileItem>& GetItems() { return items; }
+    const std::vector<ProfileItem>& GetItems() const { return items; }
     std::string GetCSVPath() const { return csv_path; }
     
     // Получение времени последнего изменения файла для проверки кэша

@@ -5,8 +5,10 @@
 #include <cstdio>
 #include <ctime>
 #include <string>
+#include <unordered_map>
+#include <fstream>
 #include "lzma.h"
-
+#include "ItemWire.h"
 
 static const uint16_t SR_AMMO_DICT       = 0x0007;
 static const uint16_t SR_AMMO_ROUNDS     = 120;
@@ -69,7 +71,7 @@ static bool SR_ParseWeapon(const uint8_t* buf, int len,
     if (len < 6 + 16 + 1) return false;
     rec = buf + 6; recLen = len - 6 - 1;
     memcpy(&weaponIid, rec, 4);
-    memcpy(&weaponDict, rec + 12, 2);
+    memcpy(&weaponDict, rec + 10, 2);
     int p = 16;
     auto need=[&](int n){ return p + n <= recLen; };
     auto rd8 =[&]()->uint8_t { return rec[p++]; };
@@ -88,6 +90,123 @@ static bool SR_ParseWeapon(const uint8_t* buf, int len,
         mods.push_back(m);
     }
     return mods.size() <= 20;
+}
+
+static std::unordered_map<uint16_t,uint16_t> g_weaponAmmo;
+
+static void SR_LoadAmmo(const char* path){
+    g_weaponAmmo.clear();
+    std::ifstream f(path, std::ios::binary);
+    if(!f.is_open()){ printf("[SR] ERROR: cannot open %s\n", path); return; }
+
+    std::string line;
+    if(!std::getline(f, line)) return;
+    if(line.size()>=3 && (unsigned char)line[0]==0xEF) line = line.substr(3);
+
+    char sep = ';';
+    if(line.find(';') == std::string::npos){
+        if(line.find('\t') != std::string::npos) sep = '\t';
+        else if(line.find(',') != std::string::npos) sep = ',';
+    }
+    auto split = [&](const std::string& s){
+        std::vector<std::string> v; std::string c;
+        for(char ch : s){
+            if(ch == sep){ v.push_back(c); c.clear(); }
+            else if(ch != '\r') c += ch;
+        }
+        v.push_back(c); return v;
+    };
+
+    auto hdr = split(line);
+    int iW = -1, iA = -1;
+    for(int i = 0; i < (int)hdr.size(); ++i){
+        if(hdr[i] == "weapon_dict") iW = i;
+        if(hdr[i] == "ammo_dict")   iA = i;
+    }
+    if(iW < 0) iW = 0;
+    if(iA < 0) iA = 2;
+
+    size_t n = 0;
+    while(std::getline(f, line)){
+        auto c = split(line);
+        if((int)c.size() <= max(iW, iA)) continue;
+        uint32_t w = (uint32_t)strtoul(c[iW].c_str(), 0, 10);
+        uint32_t a = (uint32_t)strtoul(c[iA].c_str(), 0, 10);
+        if(w && w <= 0xFFFF && a && a <= 0xFFFF){
+            g_weaponAmmo[(uint16_t)w] = (uint16_t)a;
+            ++n;
+        }
+    }
+    printf("[SR] weapon_ammo: %zu (sep='%c')\n", n, sep == '\t' ? 'T' : sep);
+}
+
+static const ProfileItem* SR_FindWeapon(const std::vector<ProfileItem>& items,
+                                        uint16_t dict, uint32_t inst)
+{
+    if (inst)
+        for (const auto& it : items)
+            if (it.id_inst == inst) return &it;
+
+    const ProfileItem* best = nullptr;
+    for (const auto& it : items)
+        if (it.id_dict == dict)
+            if (!best || it.attachments.size() > best->attachments.size())
+                best = &it;
+    return best;
+}
+
+static std::unordered_map<uint16_t, std::vector<SlotMod>> g_defMods;
+static std::unordered_map<uint16_t, uint16_t> g_baseItem;
+
+static void SR_LoadDefMods(const char* path){
+    std::ifstream f(path);
+    if(!f.is_open()){ printf("[SR] no %s\n", path); return; }
+    std::string line; std::getline(f,line);
+    while(std::getline(f,line)){
+        if(line.empty()) continue;
+        std::vector<std::string> c; std::string cur;
+        for(char ch:line){ if(ch==';'){c.push_back(cur);cur.clear();} else cur+=ch; }
+        c.push_back(cur);
+        if(c.size()<4) continue;
+        uint16_t w=(uint16_t)strtoul(c[0].c_str(),0,10);
+        uint16_t m=(uint16_t)strtoul(c[3].c_str(),0,10);
+        if(w&&m&&!c[2].empty()) g_defMods[w].push_back(SlotMod{c[2],m});
+    }
+    printf("[SR] default modules: %zu weapons\n", g_defMods.size());
+}
+
+static void SR_LoadBaseItems(const char* path){    // items.csv
+    std::ifstream f(path);
+    if(!f.is_open()) return;
+    std::string line; std::getline(f,line);
+    auto sp=[](const std::string& s){ std::vector<std::string> v; std::string c;
+        for(char ch:s){ if(ch==';'){v.push_back(c);c.clear();} else c+=ch; } v.push_back(c); return v; };
+    auto hdr=sp(line); int iD=-1,iB=-1;
+    for(int i=0;i<(int)hdr.size();++i){
+        if(hdr[i]=="dict_id") iD=i;
+        if(hdr[i]=="base_item_dict_id") iB=i;
+    }
+    if(iD<0||iB<0) return;
+    while(std::getline(f,line)){
+        auto c=sp(line);
+        if((int)c.size()<=max(iD,iB)) continue;
+        uint16_t d=(uint16_t)strtoul(c[iD].c_str(),0,10);
+        uint16_t b=(uint16_t)strtoul(c[iB].c_str(),0,10);
+        if(d&&b) g_baseItem[d]=b;
+    }
+    printf("[SR] base items: %zu\n", g_baseItem.size());
+}
+
+static uint16_t SR_AmmoFor(uint16_t wd){
+    for(int hop=0; hop<4; ++hop){
+        auto it=g_weaponAmmo.find(wd);
+        if(it!=g_weaponAmmo.end() && it->second) return it->second;
+        auto b=g_baseItem.find(wd);
+        if(b==g_baseItem.end()||!b->second||b->second==wd) break;
+        wd=b->second;                       // премиум-вариант → базовое оружие
+    }
+    printf("[SR] WARNING: no compatible_ammo for %u, fallback %u\n", wd, SR_AMMO_DICT);
+    return SR_AMMO_DICT;
 }
 
 static void SR_AiBlock(SRWriter& w) {
@@ -167,16 +286,57 @@ static void SR_BotRecord(SRWriter& w, int k, uint16_t weaponDict, uint16_t ammoD
     w.u32(3); w.f32(1.0f); w.u8(75); w.u8(1);
 }
 
-inline bool SR_BuildOptions(const uint8_t* buf, int len, std::vector<uint8_t>& out) {
+inline bool SR_BuildOptions(const uint8_t* buf, int len,
+                            const std::vector<ProfileItem>& items,
+                            std::vector<uint8_t>& out)
+{
     const uint8_t* rec = nullptr; int recLen = 0;
     uint32_t weaponIid = 0; uint16_t weaponDict = 0;
     std::vector<SRMod> mods;
     if (!SR_ParseWeapon(buf, len, rec, recLen, weaponIid, weaponDict, mods)) return false;
+    if (weaponDict == 0) weaponDict = 0x0003;
 
-    const bool hasAmmo = (SR_AMMO_DICT != 0);
+    // модули берём из профиля, а не из пустого запроса клиента
+        mods.clear();
+    std::vector<ProfileItem> local = items;          // копия — пополнится синтетикой
+    const ProfileItem* pw = SR_FindWeapon(local, weaponDict, weaponIid);
+    uint32_t useIid = weaponIid ? weaponIid : 0x7FFF0002u;
+
+    if (!pw) {
+        ProfileItem synth;
+        synth.id_inst = useIid;
+        synth.id_dict = weaponDict;
+        synth.id_camodict = weaponDict;
+        synth.id_qty = 0;
+        uint32_t mid = 0x7FFF1000u;
+        auto dm = g_defMods.find(weaponDict);
+        if (dm != g_defMods.end())
+            for (const auto& b : dm->second) {
+                ProfileItem m;
+                m.id_inst = mid++; m.id_dict = b.dict; m.id_camodict = b.dict;
+                m.id_qty = 0xFFFFFFFF; m.id_owner = 0;
+                local.push_back(m);
+                synth.attachments[b.slot] = m.id_inst;
+            }
+        local.push_back(synth);
+        pw = &local.back();
+        printf("[SR] synth weapon 0x%04X, default modules=%zu\n",
+               weaponDict, synth.attachments.size());
+    }
+    useIid = pw->id_inst;
+    for (const auto& a : pw->attachments) {
+        SRMod m; m.slot = a.first; m.uid = a.second; m.dict = 0;
+        for (const auto& o : local) if (o.id_inst == a.second) { m.dict = o.id_dict; break; }
+        if (m.dict) mods.push_back(m);
+    }
+    printf("[SR] weapon dict=%u inst=0x%08X profile=%s mods=%zu\n",
+           weaponDict, useIid, pw ? "yes" : "NO", mods.size());
+
+    const uint16_t ammoDict  = SR_AmmoFor(weaponDict);
+    const bool     hasAmmo   = (ammoDict != 0);
     const uint16_t botWeapon = SR_BOT_WEAPON_DICT ? SR_BOT_WEAPON_DICT : weaponDict;
-    const uint16_t botAmmo   = SR_BOT_AMMO_DICT   ? SR_BOT_AMMO_DICT   : SR_AMMO_DICT;
-    const int bots = SR_BOT_COUNT;
+    const uint16_t botAmmo   = SR_BOT_AMMO_DICT   ? SR_BOT_AMMO_DICT   : ammoDict;
+    const int bots   = SR_BOT_COUNT;
     const int nItems = 1 + (hasAmmo ? 1 : 0) + (int)mods.size();
     if (nItems > 255 || 1 + bots > 20) return false;
     uint32_t matchId = (uint32_t)((time(nullptr) & 0x7FFFFFFF) | 1);
@@ -187,59 +347,73 @@ inline bool SR_BuildOptions(const uint8_t* buf, int len, std::vector<uint8_t>& o
     w.u32(matchId);
     w.u8(0); w.u8(1); w.u8(0); w.u8(0); w.u8(1); w.u8(0);
     w.str("shooting_range"); w.str("shooting_range/test");
-    // человек (без изменений — он работает)
+
+    // человек
     w.u8(0); w.str("TestPlayer"); w.str("");
     uint64_t acc = 1; w.raw((const uint8_t*)&acc, 8);
     w.u32(0); w.u32(0); w.u32(0xFFFFFFFF);
     w.u8(0); w.u8(0); w.u8(0); w.u32(0); w.u32(0); w.u16(0);
     w.u8(1); w.u8((uint8_t)nItems);
     w.u8(0); w.u8(1); w.u32(1); w.str("p");
-    uint32_t mask = (1u<<7); if (hasAmmo) mask |= (1u<<8);
+    uint32_t mask = (1u << 7); if (hasAmmo) mask |= (1u << 8);
     w.u32(mask);
     w.u16(0); w.u16(0);
     if (hasAmmo) { w.u16(1); w.u16(SR_AMMO_ROUNDS); }
-    for (int i=0;i<18;i++) w.u8(0);
+    for (int i = 0; i < 18; i++) w.u8(0);
     w.str("");
-    w.raw(rec, recLen);
+
+    // оружие: полная запись из профиля (модификаторы + n4)
+    if (pw) {
+        IW iw; WriteItemRecord(iw, *pw, local);
+        w.raw(iw.b.data(), iw.b.size());
+    } else {
+        std::vector<uint8_t> wrec(rec, rec + recLen);
+        memcpy(wrec.data(), &useIid, 4);
+        uint32_t val = weaponDict; memcpy(wrec.data() + 12, &val, 4);
+        w.raw(wrec.data(), wrec.size());
+    }
     if (hasAmmo) {
-        w.u32(0x7FFF0001); w.u32(0); w.u16(0); w.u16(SR_AMMO_DICT); w.u32(SR_AMMO_STORAGE);
+        w.u32(0x7FFF0001); w.u32(0); w.u16(0); w.u16(ammoDict); w.u32(SR_AMMO_STORAGE);
         w.u8(0); w.u8(0); w.u8(0); w.u8(0);
     }
     for (const auto& m : mods) {
-        w.u32(m.uid); w.u32(weaponIid); w.u16(0); w.u16(m.dict); w.u32(1);
-        w.u8(0); w.u8(0); w.u8(0); w.u8(0);
+        const ProfileItem* mi = nullptr;
+        for (const auto& o : local) if (o.id_inst == m.uid) { mi = &o; break; }
+        if (mi) { IW iw; WriteItemRecord(iw, *mi, local); w.raw(iw.b.data(), iw.b.size()); }
+        else {
+            w.u32(m.uid); w.u32(useIid); w.u16(0); w.u16(m.dict); w.u32(1);
+            w.u8(0); w.u8(0); w.u8(0); w.u8(0);
+        }
     }
-    // боты с полным китом
-    for (int k = 0; k < bots; k++)
-        SR_BotRecord(w, k, botWeapon, botAmmo, mods);
+
+    for (int k = 0; k < bots; k++) SR_BotRecord(w, k, botWeapon, botAmmo, mods);
     for (int i = 0; i < 100; i++) w.u8(0);
     out.swap(w.b);
     return true;
 }
 
-inline bool SR_Make83Payload(const uint8_t* buf, int len, std::vector<uint8_t>& payload) {
+inline bool SR_Make83Payload(const uint8_t* buf, int len,
+                             const std::vector<ProfileItem>& items,
+                             std::vector<uint8_t>& payload)
+{
     std::vector<uint8_t> opts;
-    if (!SR_BuildOptions(buf, len, opts)) return false;
+    if (!SR_BuildOptions(buf, len, items, opts)) return false;
     printf("[SR] options: %zu bytes, players=%d\n", opts.size(), 1 + SR_BOT_COUNT);
     if (SR_DEBUG_DUMP) {
         for (size_t i = 0; i < opts.size(); i += 16) {
             printf("  %04X: ", (unsigned)i);
-            for (size_t j = 0; j < 16 && i+j < opts.size(); j++) printf("%02X ", opts[i+j]);
+            for (size_t j = 0; j < 16 && i + j < opts.size(); j++) printf("%02X ", opts[i + j]);
             printf("\n");
         }
     }
-    std::vector<uint8_t> blob; 
-    
-    if (!SR_CompressLZMA2(opts, blob)) {   // сжатие; если не вышло — stored
-        blob.clear();
-        SR_StoredLZMA2(opts, blob);
-    }
+    std::vector<uint8_t> blob;
+    if (!SR_CompressLZMA2(opts, blob)) { blob.clear(); SR_StoredLZMA2(opts, blob); }
     printf("[SR] raw=%zu packed=%zu\n", opts.size(), blob.size());
 
     payload.clear();
     payload.push_back(0x5B); payload.push_back(0x03);
     uint32_t sz = (uint32_t)blob.size();
-    for (int i = 0; i < 4; i++) payload.push_back((sz >> (8*i)) & 0xFF);
+    for (int i = 0; i < 4; i++) payload.push_back((sz >> (8 * i)) & 0xFF);
     payload.insert(payload.end(), blob.begin(), blob.end());
     return true;
 }

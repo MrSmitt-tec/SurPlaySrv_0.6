@@ -4,6 +4,7 @@
 #include <wincrypt.h>
 #include <stdio.h>
 #include <vector>
+#include <set>
 #include <unordered_map>
 #include <thread>
 #include <chrono>
@@ -14,6 +15,7 @@
 #include <fstream>
 #include <sstream>
 #include <filesystem>
+#include <functional>
 
 #include "ProfileBuilder.h"
 #include "Packet82Builder.h"
@@ -26,10 +28,18 @@
 #include "ProfileInventory.h"
 #include "PacketB3Builder.h"
 #include "GameServer.h"
+#include "ItemWire.h"
 #include "ShootingRange.h"
 #include "Workshop60.h"
 #include "Craft45.h"
 #include "Shop.h"
+#include "SrpPush.h"
+#include "PlayerLobby.h"
+#include "FactionPush.h"
+#include "ModuleSlots.h"
+#include "WeaponSlotsCsv.h"
+#include "ProfileResources.h"
+#include "ModGen.h"
 
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "crypt32.lib")
@@ -39,15 +49,21 @@
 #define UDP_PORT 65001
 #define PACKETS_DIR "packets/"
 
-// Глобальные объекты
+// ================= ГЛОБАЛЬНЫЕ ОБЪЕКТЫ =================
+PlayerLobby g_lobby;
+
 Packet89Builder g_items89;
 PacketB3Builder g_itemsB3;
 ModifierGenerator g_modGen;
 ProfileInventory g_profile("TestPlayer", 0x10270000);
+ProfileResources g_resources("TestPlayer");
 
 std::unordered_map<uint16_t, uint8_t> g_itemTypes;
 std::unordered_map<uint32_t, std::vector<uint32_t>> g_pendingModifiers;
 std::unordered_map<uint32_t, uint32_t> g_pendingReroll;
+
+// дефолтные модули, созданные вместе с оружием: удаляются при вытеснении
+static std::set<uint32_t> g_defaultModInsts;
 
 // ================= PACKET LOADER =================
 struct PacketTemplate {
@@ -109,8 +125,8 @@ public:
 
     bool LoadAll() {
         const char* files[] = {
-            "0x80.txt","0x8F.txt","0x87.txt","0x89.txt",
-            "0x8B.txt","0x8C.txt","0x9D.txt","0x85.txt","0xB0.txt", nullptr
+            "0x80.txt","0x8F.txt","0x87.txt","0x89.txt", "0x8B.txt",
+            "0x8C.txt","0x9D.txt","0x85.txt","0xB0.txt", nullptr
         };
         int loaded = 0;
         for (int i = 0; files[i]; i++) {
@@ -137,6 +153,8 @@ bool g_running = true;
 std::mutex session_mutex;
 PacketLoader g_loader;
 
+static std::set<uint16_t> g_ammoDicts;
+
 // ================= SESSION =================
 struct Session {
     SOCKET tcp = 0;
@@ -159,13 +177,16 @@ struct Session {
     bool client_addr_saved = false;
     bool active = true;
     int lobby_step = 0;
-    int ack_timeout = 3000;
+    int ack_timeout = 1000;
     bool waiting_for_53 = false;
     DWORD time_53_start = 0;
     uint8_t last_order_id = 0;
     std::string player_name = "TestPlayer";
 
-    bool  in_local_match = false;      // тир/локальный матч запущен
+    DWORD lobby_done_time = 0;
+    bool  faction_refreshed = false;
+
+    bool  in_local_match = false;
     DWORD local_match_start = 0;
 
     ProfileBuilder profile;
@@ -304,10 +325,7 @@ void SendUDP_ACK(Session* s, SOCKET u, uint16_t ackSeq) {
 
 void SendFromConfig(Session* s, SOCKET u, uint8_t type, const char* name) {
     const PacketTemplate* tmpl = g_loader.Get(type);
-    if (!tmpl) {
-        PrintTime(); printf("[UDP] ERROR: 0x%02X not found!\n", type);
-        return;
-    }
+    if (!tmpl) { PrintTime(); printf("[UDP] ERROR: 0x%02X not found!\n", type); return; }
 
     std::vector<uint8_t> pkt(4 + tmpl->data.size());
     BuildUDPHeader(s, pkt.data(), type, (uint16_t)s->last_seq);
@@ -315,13 +333,14 @@ void SendFromConfig(Session* s, SOCKET u, uint8_t type, const char* name) {
 
     if (pkt[4] > s->last_order_id) s->last_order_id = pkt[4];
 
-    sendto(u, (char*)pkt.data(), pkt.size(), 0, (sockaddr*)&s->client_addr, sizeof(s->client_addr));
+    sendto(u, (char*)pkt.data(), (int)pkt.size(), 0,
+           (sockaddr*)&s->client_addr, sizeof(s->client_addr));
     PrintTime(); printf("[UDP >>>] %s 0x%02X: oid=%d, size=%zu\n", name, type, pkt[4], pkt.size());
 }
 
 void SendProfile(Session* s, SOCKET u) {
     if (!s->profile.ready) return;
-    auto body = s->profile.Build();
+    auto body = s->profile.Build(g_profile.GetItems());
 
     PrintTime(); printf("[87] Profile packet dump (%zu bytes):\n", body.size());
     DumpHex(body.data(), body.size() < 256 ? body.size() : 256);
@@ -366,49 +385,112 @@ void Send83(Session* s, SOCKET u, const std::vector<uint8_t>& payload) {
     PrintTime(); printf("[UDP >>>] 0x83: oid=%d, sub='%c', size=%zu\n", oid, payload[0], pkt.size());
 }
 
-static const uint8_t SHOP_FACTION = 1;   // 1..4 — попробуй разные
+// ---- выделенный счётчик oid для ранних 8A (не пересекается с 0..8 лобби) ----
+static uint8_t g_priceOid = 0xF0;
+static uint8_t NextPriceOid() {
+    uint8_t v = g_priceOid;
+    g_priceOid = (g_priceOid >= 0xFE) ? 0xF0 : (uint8_t)(g_priceOid + 1);
+    return v;
+}
+
+void SendRaw(Session* s, SOCKET u, uint8_t type, const std::vector<uint8_t>& body) {
+    uint8_t oid = ++s->last_order_id;
+    std::vector<uint8_t> pkt(4 + 1 + body.size());
+    BuildUDPHeader(s, pkt.data(), type, (uint16_t)s->last_seq);
+    pkt[4] = oid;
+    memcpy(&pkt[5], body.data(), body.size());
+    sendto(u, (char*)pkt.data(), (int)pkt.size(), 0,
+           (sockaddr*)&s->client_addr, sizeof(s->client_addr));
+    PrintTime(); printf("[UDP >>>] 0x%02X: oid=%d, size=%zu\n", type, oid, pkt.size());
+}
+
+// отправка с ЯВНЫМ oid — для ранних пакетов
+static void SendRawOid(Session* s, SOCKET u, uint8_t type,
+                       const std::vector<uint8_t>& body, uint8_t oid) {
+    std::vector<uint8_t> pkt(4 + 1 + body.size());
+    BuildUDPHeader(s, pkt.data(), type, (uint16_t)s->last_seq);
+    pkt[4] = oid;
+    memcpy(&pkt[5], body.data(), body.size());
+    sendto(u, (char*)pkt.data(), (int)pkt.size(), 0,
+           (sockaddr*)&s->client_addr, sizeof(s->client_addr));
+    PrintTime(); printf("[UDP >>>] 0x%02X (early): oid=%d, size=%zu\n", type, oid, pkt.size());
+}
+
+// прайс двумя половинами:early — через выделенный счётчик oid
+static void SendPricesSplit(Session* s, SOCKET u, bool early = false) {
+    auto a1 = ShopPrices8A(g_itemTypes, 2);   // оружие / броня / патроны
+    auto a2 = ShopPrices8A(g_itemTypes, 1);   // модули
+    if (early) {
+        if (!a1.empty()) SendRawOid(s, u, 0x8A, a1, NextPriceOid());
+        if (!a2.empty()) SendRawOid(s, u, 0x8A, a2, NextPriceOid());
+    } else {
+        if (!a1.empty()) SendRaw(s, u, 0x8A, a1);
+        if (!a2.empty()) SendRaw(s, u, 0x8A, a2);
+    }
+}
+
+// ================= 0x8D: СЕРВИСНЫЕ ЦЕНЫ =================
+// раскладка из sub_2001806D0: 11 x u32, затем u8 флаг, при флаге — u16
+static std::vector<uint8_t> BuildServicePrices8D() {
+    std::vector<uint8_t> b;
+    auto u32 = [&](uint32_t v) {
+        b.push_back((uint8_t)(v & 0xFF));
+        b.push_back((uint8_t)((v >> 8) & 0xFF));
+        b.push_back((uint8_t)((v >> 16) & 0xFF));
+        b.push_back((uint8_t)((v >> 24) & 0xFF));
+    };
+    auto f32 = [&](float f) { uint32_t u; memcpy(&u, &f, 4); u32(u); };
+
+    u32(500);      // [0] reroll generic
+    u32(50);       // [1] reroll premium
+    u32(1000);     // [2] profile cost
+    u32(500);      // [3] change name cost
+    u32(100000);   // [4] clan creation cost
+    u32(100);      // [5] quests reroll cost
+    f32(1.0f);     // [6] sell multiplier: 0 модификаторов
+    f32(1.25f);    // [7] 1 модификатор
+    f32(1.5f);     // [8] 2 модификатора
+    f32(2.0f);     // [9] 3 модификатора
+    u32(20);       // [10] premium exchange rate
+    b.push_back(0);
+    return b;
+}
 
 void SendGate9D(Session* s, SOCKET u, uint8_t faction) {
     const PacketTemplate* t = g_loader.Get(0x9D);
     if (!t) { SendFromConfig(s, u, 0x9D, "Settings"); return; }
 
-    std::vector<uint8_t> data = t->data;          // копия РАБОЧЕГО шаблона
-    printf("[9D] template (%zu bytes): ", data.size());
-    for (auto b : data) printf("%02X ", b);
-    printf("\n");
-
-    // data[0]=oid, body: a[1], flags[2..5], g[6..9], faction[10], h[11..12]
-    if (data.size() > 10) {
-        printf("[9D] faction byte at [10]: %02X -> %02X\n", data[10], faction);
-        data[10] = faction;
-    }
+    std::vector<uint8_t> data = t->data;
+    if (data.size() > 10) data[10] = faction;
 
     std::vector<uint8_t> pkt(4 + data.size());
     BuildUDPHeader(s, pkt.data(), 0x9D, (uint16_t)s->last_seq);
     memcpy(&pkt[4], data.data(), data.size());
-    if (pkt[4] > s->last_order_id) s->last_order_id = pkt[4];
+
+    if (s->lobby_initialized) pkt[4] = ++s->last_order_id;
+    else if (pkt[4] > s->last_order_id) s->last_order_id = pkt[4];
+
     sendto(u, (char*)pkt.data(), (int)pkt.size(), 0,
            (sockaddr*)&s->client_addr, sizeof(s->client_addr));
-    PrintTime(); printf("[UDP >>>] 0x9D (patched): oid=%d, size=%zu\n", pkt[4], pkt.size());
+    PrintTime(); printf("[UDP >>>] 0x9D faction=%d: oid=%d, size=%zu\n", faction, pkt[4], pkt.size());
 }
 
-void SendRaw(Session* s, SOCKET u, uint8_t type, const std::vector<uint8_t>& body){
-    uint8_t oid = ++s->last_order_id;
-    std::vector<uint8_t> pkt(4+1+body.size());
-    BuildUDPHeader(s, pkt.data(), type, (uint16_t)s->last_seq);
-    pkt[4]=oid; memcpy(&pkt[5], body.data(), body.size());
-    sendto(u,(char*)pkt.data(),(int)pkt.size(),0,(sockaddr*)&s->client_addr,sizeof(s->client_addr));
-    PrintTime(); printf("[UDP >>>] 0x%02X: oid=%d, size=%zu\n", type, oid, pkt.size());
-    char tag[32]; sprintf(tag,"0x%02X body",type); ShopDump(tag, body);   // ← HEX
+void SendFactionData(Session* s, SOCKET u) {
+    SendRaw(s, u, 0x96, fac::mask_96());
+    SendRaw(s, u, 0x8E, ShopFactions8E(g_lobby.faction));
+    SendRaw(s, u, 0x8D, BuildServicePrices8D());
+    SendPricesSplit(s, u);
 }
 
-void SendShopData(Session* s, SOCKET u){
-    { std::vector<uint8_t> m{0x0F}; SendRaw(s,u,0x96,m); }
-    SendRaw(s,u,0x8E, ShopFactions8E(g_activeFaction));   // 0 → кнопка «Вступить» видна
-    SendRaw(s,u,0x92, ShopFactions92(g_activeFaction));
-    SendRaw(s,u,0x8A, ShopPrices8A(g_itemTypes));
-    SendRaw(s,u,0x8D, ShopService8D());
-    { std::vector<uint8_t> z{0x00}; SendRaw(s,u,0xA4,z); } // снять «limited access»
+void SendAccountPushes(Session* s, SOCKET u) {
+    SendRaw(s, u, 0x8B, g_resources.Body8B());
+    SendRaw(s, u, 0x96, srp::faction_mask_96());
+    SendRaw(s, u, 0x8E, srp::factions_8e(g_activeFaction));
+    SendRaw(s, u, 0x92, srp::factions_92(g_activeFaction));
+    SendRaw(s, u, 0x8D, BuildServicePrices8D());
+    SendRaw(s, u, 0x9B, srp::craft_chances_9b());
+    SendRaw(s, u, 0x95, srp::shop_95());
+    SendRaw(s, u, 0xA4, srp::limited_access_off_a4());
 }
 
 void SendQueueState(Session* s, SOCKET u, uint8_t state) {
@@ -421,50 +503,103 @@ void SendQueueState(Session* s, SOCKET u, uint8_t state) {
     PrintTime(); printf("[UDP >>>] QueueState 0x85: oid=%d, state=%d\n", pkt[4], state);
 }
 
+static uint32_t FindWeaponInstForWorkshop(Session* s, uint16_t dictId) {
+    for (const auto& e : s->profile.equipment)
+        for (const auto& it : g_profile.GetItems())
+            if (it.id_inst == e.second.inst_id && it.id_dict == dictId)
+                return it.id_inst;
+    for (const auto& it : g_profile.GetItems())
+        if (it.id_dict == dictId) return it.id_inst;
+    return 0;
+}
 
-// ИСПРАВЛЕННАЯ ФУНКЦИЯ ОТПРАВКИ B3
 void SendB3(Session* s, SOCKET u, uint16_t dictId) {
-    uint32_t weaponInstId = 0;
-    for (const auto& item : g_profile.GetItems()) {
-        if (item.id_dict == dictId) {
-            weaponInstId = item.id_inst;
-            break;
-        }
-    }
-
+    uint32_t weaponInstId = FindWeaponInstForWorkshop(s, dictId);
     if (weaponInstId == 0) {
-        PrintTime(); printf("[UDP] ERROR: Weapon 0x%04X not found in profile for B3!\n", dictId);
+        PrintTime(); printf("[UDP] ERROR: Weapon 0x%04X not found for B3!\n", dictId);
         return;
     }
-
-    // Вызываем метод экземпляра g_itemsB3
-    g_itemsB3.BuildAndSave(dictId, weaponInstId, 
-                           g_profile.GetItems(), 
+    g_itemsB3.BuildAndSave(dictId, weaponInstId, g_profile.GetItems(),
                            "cache/B3_TestPlayer_raw.bin");
-
-    uint8_t oid = s->last_order_id + 1;
+    uint8_t oid = ++s->last_order_id;
     std::vector<uint8_t> pkt(4 + 1 + g_itemsB3.compressed.size());
-    
     BuildUDPHeader(s, pkt.data(), 0xB3, (uint16_t)s->last_seq);
     pkt[4] = oid;
     memcpy(&pkt[5], g_itemsB3.compressed.data(), g_itemsB3.compressed.size());
-    s->last_order_id = oid;
-
-    sendto(u, (char*)pkt.data(), pkt.size(), 0, (sockaddr*)&s->client_addr, sizeof(s->client_addr));
-    PrintTime(); printf("[UDP >>>] 0xB3: oid=%d, dictId=0x%04X, size=%zu\n", oid, dictId, pkt.size());
+    sendto(u, (char*)pkt.data(), (int)pkt.size(), 0,
+           (sockaddr*)&s->client_addr, sizeof(s->client_addr));
+    PrintTime(); printf("[UDP >>>] 0xB3: oid=%d, dictId=0x%04X, inst=0x%08X, size=%zu\n",
+                        oid, dictId, weaponInstId, pkt.size());
 }
 
 void Send84(Session* s, SOCKET u, const std::vector<uint8_t>& body) {
     uint8_t oid = s->last_order_id + 1;
-    std::vector<uint8_t> pkt(4 + 1 + body.size()); // 4 (UDP header) + 1 (oid) + body
-    
+    std::vector<uint8_t> pkt(4 + 1 + body.size());
     BuildUDPHeader(s, pkt.data(), 0x84, (uint16_t)s->last_seq);
     pkt[4] = oid;
     std::memcpy(&pkt[5], body.data(), body.size());
-    
     s->last_order_id = oid;
     sendto(u, (char*)pkt.data(), pkt.size(), 0,
            (sockaddr*)&s->client_addr, sizeof(s->client_addr));
+}
+
+// ================= ДЕФОЛТНЫЕ МОДУЛИ =================
+// помечаем модули, которые стоят в слотах и входят в дефолтную таблицу оружия
+static void MarkDefaultModules() {
+    auto& V = g_profile.GetItems();
+    for (auto& w : V) {
+        auto dm = g_items89.default_weapon_mods.find(w.id_dict);
+        if (dm == g_items89.default_weapon_mods.end()) continue;
+        for (auto& a : w.attachments) {
+            for (auto& m : V) {
+                if (m.id_inst != a.second) continue;
+                for (auto& b : dm->second)
+                    if (b.dict == m.id_dict && b.slot == a.first)
+                        g_defaultModInsts.insert(m.id_inst);
+            }
+        }
+    }
+    printf("[INIT] default modules tracked: %zu\n", g_defaultModInsts.size());
+}
+
+// удаляем дефолты, которые больше ни к чему не привязаны (вытеснены покупкой)
+static void CleanupOrphanDefaults() {
+    if (g_defaultModInsts.empty()) return;
+    auto& V = g_profile.GetItems();
+
+    std::set<uint32_t> attached;
+    for (auto& it : V)
+        for (auto& a : it.attachments) attached.insert(a.second);
+
+    std::vector<uint32_t> kill;
+    for (uint32_t inst : g_defaultModInsts)
+        if (!attached.count(inst)) kill.push_back(inst);
+    if (kill.empty()) return;
+
+    for (uint32_t k : kill) g_defaultModInsts.erase(k);
+    V.erase(std::remove_if(V.begin(), V.end(),
+            [&](const ProfileItem& x) {
+                return std::find(kill.begin(), kill.end(), x.id_inst) != kill.end();
+            }), V.end());
+    printf("[WS] removed %zu orphan default modules\n", kill.size());
+}
+
+// установка модуля в слот с удалением вытесненного дефолта
+static void AttachModuleReplace(ProfileItem& weapon, const std::string& slot, uint32_t newInst) {
+    auto& V = g_profile.GetItems();
+    auto old = weapon.attachments.find(slot);
+    if (old != weapon.attachments.end() && old->second != newInst) {
+        uint32_t oldInst = old->second;
+        if (g_defaultModInsts.count(oldInst)) {
+            g_defaultModInsts.erase(oldInst);
+            V.erase(std::remove_if(V.begin(), V.end(),
+                    [&](const ProfileItem& x) { return x.id_inst == oldInst; }), V.end());
+            printf("[WS] slot '%s': удалён дефолтный модуль inst=0x%08X\n", slot.c_str(), oldInst);
+        } else {
+            printf("[WS] slot '%s': модуль inst=0x%08X возвращён в инвентарь\n", slot.c_str(), oldInst);
+        }
+    }
+    weapon.attachments[slot] = newInst;
 }
 
 // ================= LOBBY FLOW =================
@@ -474,17 +609,21 @@ void SendNextLobbyPacket(Session* s, SOCKET u) {
 
     switch (s->lobby_step) {
         case 1: SendFromConfig(s, u, 0x8F, "AccountName"); break;
-        case 2: SendItems(s, u); break;
+        case 2: SendItems(s, u); SendPricesSplit(s, u, true); break;   // early: oid 240+
         case 3: SendProfile(s, u); break;
-        case 4: SendFromConfig(s, u, 0x8B, "Prices"); break;
-        case 5: SendFromConfig(s, u, 0x9D, "Settings"); break;
-        case 6: SendFromConfig(s, u, 0x8C, "Progress"); SendShopData(s, u); break;
+        case 4: SendRaw(s, u, 0x8B, g_resources.Body8B()); break;
+        case 5: SendGate9D(s, u, g_lobby.faction); break;
+        case 6: SendFromConfig(s, u, 0x8C, "Progress"); break;
         case 7: SendFromConfig(s, u, 0x85, "State"); break;
         case 8: SendFromConfig(s, u, 0xB0, "Finalize"); break;
         case 9:
             s->lobby_initialized = true;
+            s->lobby_done_time = GetTickCount();
+            s->faction_refreshed = false;
             PrintTime(); printf("[UDP] Lobby complete!\n");
             Send83(s, u, Packet83Builder::ForceModelUpdate());
+            SendRaw(s, u, 0x8D, BuildServicePrices8D());   // сервисные цены
+            SendPricesSplit(s, u);
             break;
     }
 
@@ -571,32 +710,52 @@ struct Packet45Data {
     uint8_t  payType = 0;
 };
 
-// Парсит пакет 0x45 со смещениями, зависящими от action
+static uint32_t CreateItemByDict(uint16_t dict, uint32_t qty) {
+    if (qty > 0) {
+        for (auto& i : g_profile.GetItems()) {
+            if (i.id_dict == dict && i.id_qty != 0 && i.id_qty != 0xFFFFFFFF) {
+                if (i.id_qty < qty)  i.id_qty = qty;
+                if (i.id_qty > 3000) i.id_qty = 3000;
+                printf("[45 00] reuse stack dict=0x%04X inst=0x%08X qty=%u\n",
+                       dict, i.id_inst, i.id_qty);
+                return i.id_inst;
+            }
+        }
+    }
+    uint32_t mx = 0;
+    for (auto& i : g_profile.GetItems()) mx = max(mx, i.id_inst);
+    ProfileItem it;
+    it.id_inst = mx + 1;
+    it.id_dict = dict; it.id_camodict = dict;
+    it.id_qty = qty; it.id_owner = 0;
+    uint32_t uid = it.id_inst;
+    g_profile.GetItems().push_back(it);
+    printf("[45 00] created dict=0x%04X inst=0x%08X qty=%u\n", dict, uid, qty);
+    return uid;
+}
+
 static bool ParsePacket45(const uint8_t* buf, int len, Packet45Data& out) {
     if (len < 6) return false;
     out.action = buf[5];
 
     switch (out.action) {
-        case 0x07: // создать модификатор (len=11)
+        case 0x07:
             if (len < 11) return false;
             out.instId  = *(uint32_t*)(buf + 6);
             out.payType = buf[10];
             return true;
-
-        case 0x08: // выбрать при создании (len=14)
+        case 0x08:
             if (len < 14) return false;
             out.instId = *(uint32_t*)(buf + 6);
             out.choice = *(uint32_t*)(buf + 10);
             return true;
-
-        case 0x05: // реролл (len=15)
+        case 0x05:
             if (len < 15) return false;
             out.instId  = *(uint32_t*)(buf + 6);
             out.oldMod  = *(uint32_t*)(buf + 10);
             out.payType = buf[14];
             return true;
-
-        case 0x06: // выбрать при реролле (len=22)
+        case 0x06:
             if (len < 22) return false;
             out.instId = *(uint32_t*)(buf + 6);
             out.oldMod = *(uint32_t*)(buf + 10);
@@ -636,6 +795,8 @@ bool ReplaceMod(uint32_t instId, uint32_t oldMod, uint32_t newMod) {
 }
 
 void RefreshInventory(Session* s, SOCKET u) {
+    g_items89.hide_insts = g_defaultModInsts;
+    ShopSetPriorityFromInventory(g_profile.GetItems());
     if (g_items89.BuildPacketBodyFromProfile(g_profile.GetItems())) {
         g_items89.SaveEncrypted("cache/89_TestPlayer_encrypt.bin");
         SendItems(s, u);
@@ -650,7 +811,7 @@ void HandleWorkshop45(Session* s, SOCKET u, const Packet45Data& d) {
     if(!it) return;
     bool gold = (d.payType==0xFF);
 
-    if(d.action==0x07){                       // CRAFT
+    if(d.action==0x07){
         std::vector<uint16_t> ex{ (uint16_t)(it->id_mod_1&0xFFFF),(uint16_t)(it->id_mod_2&0xFFFF),(uint16_t)(it->id_mod_3&0xFFFF) };
         auto offer = g_modGen.Generate(type,3,ex);
         std::sort(offer.begin(), offer.end(), [](uint32_t a, uint32_t b){
@@ -664,13 +825,13 @@ void HandleWorkshop45(Session* s, SOCKET u, const Packet45Data& d) {
         g_craftOffer[d.instId]={offer,0,gold};
         Send83(s,u,R_Craft(1,d.instId,offer));
     }
-    else if(d.action==0x08){                  // CRAFT PICK
+    else if(d.action==0x08){
         auto o=g_craftOffer.find(d.instId);
         if(o==g_craftOffer.end()||d.choice>=o->second.rows.size()){ Send83(s,u,R_Craft(2,d.instId,{})); return; }
         uint32_t nm=o->second.rows[d.choice]; g_craftOffer.erase(o);
         if(AddModToFreeSlot(d.instId,nm)){ Send83(s,u,R_CraftDone(d.instId,0,nm)); RefreshInventory(s,u); }
     }
-    else if(d.action==0x05){                  // REROLL
+    else if(d.action==0x05){
         uint16_t cur = d.oldMod & 0xFFFF;
         std::vector<uint16_t> other;
         for(uint32_t m : {it->id_mod_1, it->id_mod_2, it->id_mod_3})
@@ -678,18 +839,16 @@ void HandleWorkshop45(Session* s, SOCKET u, const Packet45Data& d) {
 
         auto rows = g_modGen.GenerateRerollOptions(type, cur, 3, other);
 
-        if(rows.empty()){                     // отказ: старая пара трижды
+        if(rows.empty()){
             g_rerollOffer.erase(d.instId);
             Send83(s, u, R_Reroll(d.instId, {d.oldMod, d.oldMod, d.oldMod}));
             return;
         }
-
-        while(rows.size() < 3) rows.push_back(d.oldMod);   // добиваем до 3
-
-        g_rerollOffer[d.instId] = {rows, d.oldMod, gold};  // ← ВОТ ЭТО БЫЛО ПОТЕРЯНО
-        Send83(s, u, R_Reroll(d.instId, rows));            // ← И ЭТО
+        while(rows.size() < 3) rows.push_back(d.oldMod);
+        g_rerollOffer[d.instId] = {rows, d.oldMod, gold};
+        Send83(s, u, R_Reroll(d.instId, rows));
     }
-    else if(d.action==0x06){                  // REROLL PICK
+    else if(d.action==0x06){
         auto o=g_rerollOffer.find(d.instId);
         uint32_t keep=d.oldMod;
         bool changed=false;
@@ -698,11 +857,10 @@ void HandleWorkshop45(Session* s, SOCKET u, const Packet45Data& d) {
             if(ReplaceMod(d.instId,d.oldMod,nm)){ keep=nm; changed=true; }
             g_rerollOffer.erase(o);
         }
-        Send83(s,u,R_RerollDone(d.instId,d.oldMod,keep));  // СНАЧАЛА ответ
-        if(changed) RefreshInventory(s,u);                 // потом записи
+        Send83(s,u,R_RerollDone(d.instId,d.oldMod,keep));
+        if(changed) RefreshInventory(s,u);
     }
 }
-
 
 // ================= UDP HANDLER =================
 void HandleUDP(SOCKET u, BYTE* buf, int len, sockaddr_in& from, int fl) {
@@ -722,78 +880,169 @@ void HandleUDP(SOCKET u, BYTE* buf, int len, sockaddr_in& from, int fl) {
     s->last_packet_received = GetTickCount();
     s->last_seq = seq;
 
-    // --- ОБРАБОТКА 0x45 (Экипировка) ---
-    if (type == 0x45) {
+    // --- 0x45: ЭКИПИРОВКА ---
+
+    if (type == 0x45 && len >= 6 && buf[5] != 0x00) {
         SendUDP_ACK(s, u, seq);
-
-        // Дамп для отладки
-        PrintTime(); printf("[UDP] 0x45 hex dump (len=%d):\n", len);
-        for (int i = 0; i < len; i++) {
-            printf("%02X ", buf[i]);
-            if ((i + 1) % 16 == 0) printf("\n");
-        }
-        printf("\n");
-
         Packet45Data d;
         if (ParsePacket45(buf, len, d)) {
-            // Мастерская: создание/реролл модификаторов
+            PrintTime(); printf("[45 %02X] inst=0x%08X choice=%u pay=%02X\n",
+                                d.action, d.instId, d.choice, d.payType);
             HandleWorkshop45(s, u, d);
-        }
-        else if (len >= 35) {
-            // Экипировка (твой существующий код)
-            uint8_t  count  = buf[10];
-            uint32_t instId = *(uint32_t*)(buf + 11);
-            uint16_t dictId = *(uint16_t*)(buf + 15);
-            uint8_t  slot   = (buf[17] < buf[18]) ? buf[17] : buf[18];
-
-            if (dictId == 0 || dictId == 0xFFFF)
-                dictId = g_profile.GetDictByInst(instId);
-            if (dictId == 0) return;
-
-            int extra_off = 11 + count * 16;
-            uint32_t action = (extra_off + 8 <= len) ? *(uint32_t*)(buf + extra_off + 4) : 0x11;
-            bool isEquip = (action & 1) != 0;
-
-            Send83(s, u, Packet83Builder::InventoryRefresh(instId));
-            Send83(s, u, Packet83Builder::ForceModelUpdate());
-
-            if (isEquip) s->profile.EquipItem(dictId, slot, instId);
-            else s->profile.UnequipSlot(slot);
-
-            SendProfile(s, u);
-            Send83(s, u, Packet83Builder::InventoryRefresh(instId));
-            Send83(s, u, Packet83Builder::ForceModelUpdate());
+        } else {
+            PrintTime(); printf("[45 %02X] parse failed (len=%d)\n", buf[5], len);
         }
         return;
     }
 
+    if (type == 0x45 && len >= 11 && buf[5] == 0x00) {
+        SendUDP_ACK(s, u, seq);
+        uint32_t profileId = *(uint32_t*)(buf+6);
+        uint8_t  n = buf[10];
+        int c = 11;
+        PrintTime(); printf("[45 00] profile=%u entries=%u\n", profileId, n);
+
+        for (int i = 0; i < n; i++) {
+            if (c + 16 > len) break;
+            uint32_t uid  = *(uint32_t*)(buf+c);
+            uint16_t dict = *(uint16_t*)(buf+c+4);
+            uint8_t  fromSlot = buf[c+6];
+            uint8_t  to   = buf[c+7];
+            c += 16;
+            printf("  [%d] uid=0x%08X dict=0x%04X %d -> %d\n", i, uid, dict, fromSlot, to);
+
+            if (to >= 100) {
+                if (fromSlot < 23) s->profile.UnequipSlot(fromSlot);
+            } else if (to < 23) {
+                if (!dict) dict = g_profile.GetDictByInst(uid);
+                if (!dict && uid <= 0xFFFF) dict = (uint16_t)uid;
+
+                bool found = false;
+                for (auto& it : g_profile.GetItems()) if (it.id_inst == uid) { found = true; break; }
+                if (!found && dict) {
+                    uint32_t q = g_ammoDicts.count(dict) ? 3000 : 0;
+                    uid = CreateItemByDict(dict, q);
+                    g_profile.Save();
+                    RefreshInventory(s, u);
+                }
+                if (dict) s->profile.EquipItem(dict, to, uid);
+            }
+        }
+        SendProfile(s, u);
+        Send83(s, u, Packet83Builder::ForceModelUpdate());
+        return;
+    }
+
+    // --- 0x46: МАГАЗИН ---
     if (type == 0x46) {
         SendUDP_ACK(s, u, seq);
         if (len < 6) return;
         uint8_t sub = buf[5];
 
-        if (sub == 0x01 && len >= 14) {                 // ПРОДАЖА
-            uint32_t item = *(uint32_t*)(buf+6);
+        // ПРОДАЖА
+        if (sub == 0x01 && len >= 14) {
+            uint32_t item   = *(uint32_t*)(buf+6);
             uint32_t amount = *(uint32_t*)(buf+10);
-            PrintTime(); printf("[SHOP] SELL item=0x%08X amount=%u\n", item, amount);
-            if (ShopSell(g_profile.GetItems(), item, amount)) {
-                g_profile.Save();
-                Send83(s, u, ShopSellReply(item, amount));
-                RefreshInventory(s, u);
-                SendProfile(s, u);
+            if (!amount) amount = 1;
+
+            auto& V = g_profile.GetItems();
+            const ProfileItem* target = nullptr;
+            for (auto& it : V) if (it.id_inst == item) { target = &it; break; }
+            if (!target) { printf("[SHOP] SELL: inst 0x%08X not found\n", item); return; }
+
+            uint16_t dict = target->id_dict;
+            uint8_t  ty   = g_itemTypes.count(dict) ? g_itemTypes[dict] : 0;
+            ShopPrice pr  = ShopPriceOf(dict, ty);
+            uint32_t refund = pr.b * amount;
+
+            // снимаем со всех слотов экипировки
+            for (auto it = s->profile.equipment.begin(); it != s->profile.equipment.end(); ) {
+                if (it->second.inst_id == item) {
+                    printf("[SHOP] SELL: unequip slot %u\n", it->first);
+                    it = s->profile.equipment.erase(it);
+                } else ++it;
             }
+            s->profile.Save();
+
+            // предмет + все привязанные модули рекурсивно
+            std::set<uint32_t> kill;
+            std::function<void(uint32_t)> collect = [&](uint32_t inst){
+                if (kill.count(inst)) return;
+                kill.insert(inst);
+                for (auto& it : V)
+                    if (it.id_inst == inst)
+                        for (auto& a : it.attachments) collect(a.second);
+            };
+            collect(item);
+
+            for (uint32_t k : kill) g_defaultModInsts.erase(k);
+            V.erase(std::remove_if(V.begin(), V.end(),
+                    [&](const ProfileItem& x){ return kill.count(x.id_inst) != 0; }),
+                    V.end());
+
+            g_resources.add(ProfileResources::SILVER, refund);
+            g_resources.Save();
+            g_profile.Save();
+
+            printf("[SHOP] SELL dict=0x%04X inst=0x%08X removed=%zu refund=%u\n",
+                   dict, item, kill.size(), refund);
+
+            Send83(s, u, ShopSellReply(item, amount));
+            SendRaw(s, u, 0x8B, g_resources.Body8B());
+            RefreshInventory(s, u);
+            SendProfile(s, u);
             return;
         }
 
-        if (sub == 0x00 && len >= 18) {                 // ПОКУПКА
-            uint16_t dict = *(uint16_t*)(buf+6);
+        // ПОКУПКА
+        if (sub == 0x00 && len >= 18) {
+            uint16_t dict  = *(uint16_t*)(buf+6);
             uint32_t count = *(uint32_t*)(buf+8);
             uint8_t  slot  = buf[12];
-            uint8_t  type  = g_itemTypes.count(dict) ? g_itemTypes[dict] : 0;
-            PrintTime(); printf("[SHOP] BUY dict=0x%04X count=%u slot=%d\n", dict, count, slot);
-            auto created = ShopBuy(g_profile.GetItems(), dict, type, g_items89.default_weapon_mods);
+            uint8_t  ty    = g_itemTypes.count(dict) ? g_itemTypes[dict] : 0;
+            if (count == 0) count = 1;
+
+            PrintTime(); printf("[SHOP] BUY dict=0x%04X count=%u slot=%d type=%u\n",
+                                dict, count, slot, ty);
+            printf("[SHOP] BUY hex:");
+            for (int i = 5; i < len; i++) printf(" %02X", buf[i]);
+            printf("\n");
+            ShopDumpInfo(dict);
+
+            ShopPrice pr = ShopPriceOf(dict, ty);
+            int cur = ShopResolveCurrency(dict, pr.kind);
+            if (cur < 0) {
+                PrintTime(); printf("[SHOP] BUY REFUSED: level locked\n");
+                Send83(s, u, ShopBuyReply({}, g_profile.GetItems()));
+                return;
+            }
+
+            uint32_t unit = (cur == ShopCurrencyIndex(pr.kind))
+                          ? pr.a
+                          : ShopGoldPrice(ty, ShopLevelOf(dict));
+            uint32_t need = unit * count;
+            printf("[SHOP] price cur=%d unit=%u need=%u have=%u\n",
+                   cur, unit, need, g_resources.get(cur));
+
+            if (!g_resources.spend(cur, need)) {
+                PrintTime(); printf("[SHOP] BUY REFUSED: not enough funds\n");
+                Send83(s, u, ShopBuyReply({}, g_profile.GetItems()));
+                return;
+            }
+            g_resources.Save();
+
+            auto created = ShopBuy(g_profile.GetItems(), dict, ty, g_items89.default_weapon_mods);
+
+            // помечаем дефолты, созданные вместе с оружием
+            auto dm = g_items89.default_weapon_mods.find(dict);
+            if (dm != g_items89.default_weapon_mods.end())
+                for (const auto& c : created)
+                    for (const auto& b : dm->second)
+                        if (b.dict == c.id_dict) g_defaultModInsts.insert(c.id_inst);
+
             g_profile.Save();
             Send83(s, u, ShopBuyReply(created, g_profile.GetItems()));
+            SendRaw(s, u, 0x8B, g_resources.Body8B());
             RefreshInventory(s, u);
             if (slot < 23 && !created.empty()) {
                 s->profile.EquipItem(dict, slot, created[0].id_inst);
@@ -804,37 +1053,38 @@ void HandleUDP(SOCKET u, BYTE* buf, int len, sockaddr_in& from, int fl) {
         return;
     }
 
+    // --- 0x4A: ФРАКЦИЯ ---
     if (type == 0x4A) {
         SendUDP_ACK(s, u, seq);
         if (len >= 7 && buf[5] == 0x00) {
             uint8_t f = buf[6];
-            PrintTime(); printf("[FACTION] 4A 00 set faction = %d\n", f);
+            PrintTime(); printf("[4A 00] faction request = %d (current %d)\n", f, g_lobby.faction);
             if (f >= 1 && f <= 4) {
-                g_activeFaction = f;
-                SendRaw(s, u, 0x8E, ShopFactions8E(f));      // ответ на 4A 00 — это 8E
-                SendRaw(s, u, 0x92, ShopFactions92(f));
+                if (f != g_lobby.faction) g_lobby.SetFaction(f);
+                ShopSetActiveFaction(g_lobby.faction);
+                SendRaw(s, u, 0x8E, ShopFactions8E(g_lobby.faction));
+                SendGate9D(s, u, g_lobby.faction);
+                SendPricesSplit(s, u);
+                Send83(s, u, std::vector<uint8_t>{0x4A, 0x00});
             }
         }
         return;
     }
 
-    // --- ОБРАБОТКА 0x4F (Match Connection) ---
+    // --- 0x4F ---
     if (type == 0x4F) {
         SendUDP_ACK(s, u, seq);
-        
         PrintTime(); printf("[UDP] 0x4F hex dump (len=%d):\n", len);
         for (int i = 0; i < len; i++) {
             printf("%02X ", buf[i]);
             if ((i + 1) % 16 == 0) printf("\n");
         }
         printf("\n");
-        
         PrintTime(); printf("[UDP] 0x4F: Match connection request\n");
         return;
     }
 
-    // --- ОБРАБОТКА 0x5B (ТИР) ---
-        // --- ОБРАБОТКА 0x5B (ТИР / Training / Tutorial) ---
+    // --- 0x5B: ТИР ---
     if (type == 0x5B) {
         SendUDP_ACK(s, u, seq);
         if (len < 6) return;
@@ -842,61 +1092,52 @@ void HandleUDP(SOCKET u, BYTE* buf, int len, sockaddr_in& from, int fl) {
         uint8_t sub = buf[5];
         PrintTime(); printf("[UDP] 0x5B sub=%d, len=%d\n", sub, len);
 
-        if (sub == 0x03) {                       // ТИР -> ЛОКАЛЬНЫЙ матч
+        if (sub == 0x03) {
             uint32_t weaponInstId = 0;
             if (len >= 10) memcpy(&weaponInstId, buf + 6, 4);
             PrintTime(); printf("[SR] range request, weapon=0x%08X\n", weaponInstId);
 
             std::vector<uint8_t> payload;
-            if (!SR_Make83Payload(buf, len, payload)) {
+            if (!SR_Make83Payload(buf, len, g_profile.GetItems(), payload)) {
                 PrintTime(); printf("[SR] ERROR: bad 5B weapon record\n");
                 return;
             }
 
-            SendQueueState(s, u, 2);             // 85 02 (queue state 2)
-            Send83(s, u, payload);               // 83 5B 03 [size][LZMA2 options]
+            SendQueueState(s, u, 2);
+            Send83(s, u, payload);
 
             s->in_local_match = true;
             s->local_match_start = GetTickCount();
-            PrintTime(); printf("[SR] LOCAL range started (payload=%zu bytes). Game server NOT needed.\n",
-                                payload.size());
+            PrintTime(); printf("[SR] LOCAL range started (payload=%zu bytes)\n", payload.size());
             return;
         }
 
-        // sub 01 (training) / 02 (tutorial) — пока не реализованы
         PrintTime(); printf("[UDP] 0x5B sub=%d not implemented yet\n", sub);
         return;
     }
 
-    // --- ОБРАБОТКА 0x60 (Мастерская) ---
+    if (type == 0x39 || type == 0x37 || type == 0x34 ||
+        type == 0x35 || type == 0x3A) {
+        SendUDP_ACK(s, u, seq);
+        return;
+    }
+
+    // --- 0x60: МАСТЕРСКАЯ ---
     if (type == 0x60) {
         SendUDP_ACK(s, u, seq);
-        
         if (len < 8) return;
-        
-        // Читаем dictId из фиксированной позиции [6-7]
+
         uint16_t dictId = *(uint16_t*)(buf + 6);
-        
-        // === КОРОТКИЙ ПАКЕТ (len=8): запрос данных мастерской ===
+
         if (len == 8) {
-            uint16_t dictId = *(uint16_t*)(buf + 6);
             PrintTime(); printf("[UDP <<<] 0x60 REQUEST dictId=0x%04X\n", dictId);
-            
             SendFromConfig(s, u, 0x9D, "Settings");
-            
-            uint32_t weaponInstId = 0;
-            for (const auto& item : g_profile.GetItems()) {
-                if (item.id_dict == dictId) {
-                    weaponInstId = item.id_inst;
-                    break;
-                }
-            }
-            
+
+            uint32_t weaponInstId = FindWeaponInstForWorkshop(s, dictId);
             if (weaponInstId != 0) {
-                g_itemsB3.BuildAndSave(dictId, weaponInstId, 
-                                       g_profile.GetItems(), 
+                g_itemsB3.BuildAndSave(dictId, weaponInstId,
+                                       g_profile.GetItems(),
                                        "cache/B3_TestPlayer_raw.bin");
-                
                 if (g_itemsB3.compressed.size() > 0) {
                     uint8_t oid = s->last_order_id + 1;
                     std::vector<uint8_t> pkt(4 + 1 + g_itemsB3.compressed.size());
@@ -904,19 +1145,16 @@ void HandleUDP(SOCKET u, BYTE* buf, int len, sockaddr_in& from, int fl) {
                     pkt[4] = oid;
                     memcpy(&pkt[5], g_itemsB3.compressed.data(), g_itemsB3.compressed.size());
                     s->last_order_id = oid;
-                    
-                    sendto(u, (char*)pkt.data(), pkt.size(), 0, (sockaddr*)&s->client_addr, sizeof(s->client_addr));
-                    PrintTime(); printf("[UDP >>>] 0xB3: oid=%d, dictId=0x%04X, size=%zu\n", 
+                    sendto(u, (char*)pkt.data(), pkt.size(), 0,
+                           (sockaddr*)&s->client_addr, sizeof(s->client_addr));
+                    PrintTime(); printf("[UDP >>>] 0xB3: oid=%d, dictId=0x%04X, size=%zu\n",
                                         oid, dictId, pkt.size());
                 }
             }
             return;
         }
-        
 
-        // === ДЛИННЫЙ ПАКЕТ (len > 8): изменение привязок модулей ===
         if (len > 8 && len >= 16) {
-
             PrintTime(); printf("[UDP] 0x60 ACTION hex dump (len=%d):\n", len);
             for (int i = 0; i < len; i++) {
                 printf("%02X ", buf[i]);
@@ -924,36 +1162,29 @@ void HandleUDP(SOCKET u, BYTE* buf, int len, sockaddr_in& from, int fl) {
             }
             printf("\n");
 
-            // Для длинного пакета структура другая:
-            // buf[6-9] = instId оружия
-            // buf[10-11] = dictId оружия
-            // buf[12-15] = opCount
             uint32_t weaponInstId = *(uint32_t*)(buf + 6);
-            uint16_t dictId = *(uint16_t*)(buf + 10);
-            uint8_t opCount = buf[12];
-            
-            PrintTime(); printf("[UDP <<<] 0x60 ACTION dictId=0x%04X, instId=0x%08X, ops=%d, len=%d\n", 
-                                dictId, weaponInstId, opCount, len);
-            
-            // Применяем изменения к профилю
-            uint32_t wuid; uint16_t wdict; std::vector<WSAction> acts;
-            if (ParseWorkshop60(buf, len, wuid, wdict, acts)) {
-                ApplyWorkshop60(g_profile.GetItems(), wuid, wdict, acts);
+            uint16_t wdict        = *(uint16_t*)(buf + 10);
+            uint8_t  opCount      = buf[12];
+
+            PrintTime(); printf("[UDP <<<] 0x60 ACTION dictId=0x%04X, instId=0x%08X, ops=%d, len=%d\n",
+                                wdict, weaponInstId, opCount, len);
+
+            uint32_t wuid; uint16_t wd; std::vector<WSAction> acts;
+            if (ParseWorkshop60(buf, len, wuid, wd, acts)) {
+                ApplyWorkshop60(g_profile.GetItems(), wuid, wd, acts);
+                CleanupOrphanDefaults();          // вытесненные дефолты убираем
                 g_profile.Save();
                 printf("[WS60] applied %zu actions on weapon 0x%08X\n", acts.size(), wuid);
             } else {
                 printf("[WS60] parse failed\n");
             }
-            
-            // Сохраняем обновлённый профиль в CSV
+
             g_profile.Save();
-            
-            // Перегенерируем B3
-            g_itemsB3.BuildAndSave(dictId, weaponInstId, 
-                                   g_profile.GetItems(), 
+
+            g_itemsB3.BuildAndSave(wdict, weaponInstId,
+                                   g_profile.GetItems(),
                                    "cache/B3_TestPlayer_raw.bin");
-            
-            // Отправляем обновленный B3
+
             if (g_itemsB3.compressed.size() > 0) {
                 uint8_t oid = s->last_order_id + 1;
                 std::vector<uint8_t> pkt(4 + 1 + g_itemsB3.compressed.size());
@@ -961,69 +1192,40 @@ void HandleUDP(SOCKET u, BYTE* buf, int len, sockaddr_in& from, int fl) {
                 pkt[4] = oid;
                 memcpy(&pkt[5], g_itemsB3.compressed.data(), g_itemsB3.compressed.size());
                 s->last_order_id = oid;
-                sendto(u, (char*)pkt.data(), pkt.size(), 0, (sockaddr*)&s->client_addr, sizeof(s->client_addr));
+                sendto(u, (char*)pkt.data(), pkt.size(), 0,
+                       (sockaddr*)&s->client_addr, sizeof(s->client_addr));
                 PrintTime(); printf("[UDP >>>] 0xB3 updated: size=%zu\n", pkt.size());
             }
-            
-            // Перегенерируем 89 (инвентарь)
-            if (g_items89.BuildPacketBodyFromProfile(g_profile.GetItems())) {
-                g_items89.SaveEncrypted("cache/89_TestPlayer_encrypt.bin");
-                uint8_t oid = s->last_order_id + 1;
-                auto body = g_items89.BuildBody(oid);
-                std::vector<uint8_t> pkt_89(4 + body.size());
-                BuildUDPHeader(s, pkt_89.data(), 0x89, (uint16_t)s->last_seq);
-                memcpy(&pkt_89[4], body.data(), body.size());
-                s->last_order_id = oid;
-                sendto(u, (char*)pkt_89.data(), pkt_89.size(), 0, (sockaddr*)&s->client_addr, sizeof(s->client_addr));
-                PrintTime(); printf("[UDP >>>] 0x89 updated: items=%u\n", g_items89.item_count);
-            }
-            
-            // Перегенерируем 87 (экипировка)
-            auto profileData = s->profile.Build();
-            std::vector<uint8_t> pkt_87(4 + profileData.size());
-            BuildUDPHeader(s, pkt_87.data(), 0x87, (uint16_t)s->last_seq);
-            memcpy(&pkt_87[4], profileData.data(), profileData.size());
-            uint8_t oid = s->last_order_id + 1;
-            pkt_87[4] = oid;
-            s->last_order_id = oid;
-            sendto(u, (char*)pkt_87.data(), pkt_87.size(), 0, (sockaddr*)&s->client_addr, sizeof(s->client_addr));
-            PrintTime(); printf("[UDP >>>] 0x87 updated: size=%zu\n", pkt_87.size());
-            
-            // Подтверждение закрытия мастерской
+
+            RefreshInventory(s, u);
+            SendProfile(s, u);
             Send83(s, u, Packet83Builder::WorkshopClose(weaponInstId));
-            
             PrintTime(); printf("[UDP] Workshop changes applied!\n");
             return;
         }
     }
 
-    // --- ОБРАБОТКА 0x62 (Закрытие меню тренировочного боя) ---
+    // --- 0x62 ---
     if (type == 0x62) {
         SendUDP_ACK(s, u, seq);
-        
         if (len < 5) return;
-        
+
         uint8_t oid = buf[4];
         uint8_t cmd = (len > 5) ? buf[5] : 0;
-        
         PrintTime(); printf("[UDP] 0x62: oid=%d, cmd=%d (0x%02X)\n", oid, cmd, cmd);
-        
+
         switch (cmd) {
-            case 28: { // Закрытие тренировочного боя
+            case 28: {
                 uint64_t accId = 0;
                 if (len >= 14) accId = *(uint64_t*)(buf + 6);
                 PrintTime(); printf("[UDP] 0x62: CLOSE training battle (account=%llu)\n", accId);
-                
-                // Возвращаем в лобби: отправляем 0x83 'H' с подсказкой
                 Send83(s, u, Packet83Builder::ShowWorkshopHint("process_succeeded_check_ready_for_clan_match"));
                 break;
             }
-            case 35: { // Старт матча
+            case 35:
                 PrintTime(); printf("[UDP] 0x62: START MATCH!\n");
-                // TODO: запуск игровой сессии
                 break;
-            }
-            case 34: { // Ready/Cancel
+            case 34: {
                 uint8_t flag = (len > 6) ? buf[6] : 0;
                 PrintTime(); printf("[UDP] 0x62: ready=%d\n", flag);
                 break;
@@ -1040,7 +1242,7 @@ void HandleUDP(SOCKET u, BYTE* buf, int len, sockaddr_in& from, int fl) {
         return;
     }
 
-    // --- ОСТАЛЬНЫЕ ПАКЕТЫ ---
+    // --- ОСТАЛЬНЫЕ ---
     if (type == 0x2E) {
         PrintTime(); printf("[UDP] Session Reset\n");
         s->lobby_initialized = false; s->lobby_step = 0;
@@ -1074,12 +1276,14 @@ void HandleUDP(SOCKET u, BYTE* buf, int len, sockaddr_in& from, int fl) {
             s->lobby_step = 1;
             SendNextLobbyPacket(s, u);
         }
-        else if (s->in_local_match &&
-                 GetTickCount() - s->local_match_start > 3000) {
-            // первый 53-flush после старта = выход из тира
+        else if (s->in_local_match && GetTickCount() - s->local_match_start > 1000) {
             s->in_local_match = false;
-            SendQueueState(s, u, 0);             // 85 00 -> кнопка Play снова активна
+            SendQueueState(s, u, 0);
             PrintTime(); printf("[SR] range left -> queue state 0\n");
+        }
+        else {
+            s->faction_refreshed = false;
+            s->lobby_done_time = GetTickCount();
         }
         return;
     }
@@ -1116,6 +1320,7 @@ void CheckTimeoutsThread() {
         for (auto& p : sessions) {
             Session* s = &p.second;
             if (!s->active || !s->udp_ready) continue;
+
             if (s->waiting_for_53 && now - s->time_53_start > 5000) {
                 s->waiting_for_53 = false; s->lobby_step = 1;
                 SendNextLobbyPacket(s, g_udp_socket);
@@ -1128,6 +1333,17 @@ void CheckTimeoutsThread() {
                 } else {
                     s->waiting_for_ack = false; s->lobby_step = 0;
                 }
+            }
+            if (s->lobby_initialized && !s->faction_refreshed &&
+                s->lobby_done_time && now - s->lobby_done_time > 3000)
+            {
+                s->faction_refreshed = true;
+                PrintTime(); printf("[LOBBY] late faction refresh\n");
+                SendRaw(s, g_udp_socket, 0x96, fac::mask_96());
+                SendRaw(s, g_udp_socket, 0x8E, ShopFactions8E(g_lobby.faction));
+                SendGate9D(s, g_udp_socket, g_lobby.faction);
+                SendRaw(s, g_udp_socket, 0x8D, BuildServicePrices8D());
+                SendPricesSplit(s, g_udp_socket);
             }
         }
     }
@@ -1164,7 +1380,7 @@ void HandleClient(SOCKET c) {
     BYTE loginBuf[1024];
     int ls = recv(c, (char*)loginBuf, sizeof(loginBuf), 0);
     if (ls <= 0) { closesocket(c); return; }
-    
+
     std::vector<BYTE> ch;
     ch.push_back(0); ch.push_back(0);
     DWORD ks = (DWORD)publicKeyDER.size();
@@ -1177,7 +1393,7 @@ void HandleClient(SOCKET c) {
     BYTE secBuf[256];
     int ss = recv(c, (char*)secBuf, sizeof(secBuf), 0);
     if (ss <= 0) { closesocket(c); return; }
-    
+
     std::vector<BYTE> succ = { 0x00,0x01,0x00,0x00,0x00,0x01,0x00,0x00,0x7F,0xE9,0xFD };
     SendPacket(c, 11, succ);
     PrintTime(); printf("[*] TCP handshake complete\n");
@@ -1187,7 +1403,7 @@ void HandleClient(SOCKET c) {
 // ================= ИНИЦИАЛИЗАЦИЯ ИНВЕНТАРЯ =================
 void InitializeInventoryFromProfile() {
     printf("\n[INIT] Loading inventory profile...\n");
-    
+
     ModuleGenerator gen(0x10000);
     if (!gen.LoadDatabase("base/items_spec_pair_mod.csv")) {
         printf("[-] Failed to load module database!\n");
@@ -1197,7 +1413,6 @@ void InitializeInventoryFromProfile() {
     g_items89.LoadDefaultWeapon("base/items_default_weapon.csv");
     printf("[INIT] Loaded default_weapon_mods: %zu weapons\n", g_items89.default_weapon_mods.size());
 
-    //std::unordered_map<uint16_t, uint8_t> item_types;
     g_itemTypes.clear();
     std::ifstream f_all("base/items_all.csv");
     if (f_all.is_open()) {
@@ -1232,7 +1447,6 @@ void InitializeInventoryFromProfile() {
         }
     }
 
-    std::string csv_path = g_profile.GetCSVPath();
     std::string raw_path = "cache/89_TestPlayer_raw.bin";
     std::string enc_path = "cache/89_TestPlayer_encrypt.bin";
 
@@ -1244,14 +1458,14 @@ void InitializeInventoryFromProfile() {
             line.erase(0, line.find_first_not_of(" \t\r\n"));
             line.erase(line.find_last_not_of(" \t\r\n") + 1);
             if (line.empty() || line[0] == '#') continue;
-            
+
             size_t pos = line.find("0x");
             if (pos == std::string::npos) pos = line.find("0X");
             if (pos == std::string::npos) continue;
-            
+
             size_t end = pos + 2;
             while (end < line.size() && isxdigit((unsigned char)line[end])) end++;
-            
+
             uint16_t dict_id = (uint16_t)std::stoul(line.substr(pos, end - pos), nullptr, 16);
             uint8_t type = g_itemTypes.count(dict_id) ? g_itemTypes[dict_id] : 0;
 
@@ -1322,19 +1536,181 @@ int main(int argc, char** argv) {
     }
 
     printf("\n===================================================\n");
-    printf("|  Survarium Emulator v26.0 (ProfileBuilder)      |\n");
+    printf("|  Survarium Emulator v26.1 (ProfileBuilder)      |\n");
     printf("===================================================\n\n");
 
     if (!g_loader.LoadAll()) { printf("[-] Packet load failed\n"); return 1; }
     if (!GenerateRSAKey()) { printf("[-] RSA failed\n"); return 1; }
-    
+
     g_profile.Init();
+    g_resources.Load();
+    g_resources.Save();
+    g_lobby.Load();
+
+    ShopSetActiveFaction(g_lobby.faction);
 
     InitializeInventoryFromProfile();
+
+    // склеиваем дубликаты стеков патронов
+    {
+        auto& V = g_profile.GetItems();
+        std::unordered_map<uint16_t, size_t> first;
+        std::vector<size_t> kill;
+        for (size_t i = 0; i < V.size(); ++i) {
+            uint32_t q = V[i].id_qty;
+            if (q == 0 || q == 0xFFFFFFFF) continue;
+            auto f = first.find(V[i].id_dict);
+            if (f == first.end()) { first[V[i].id_dict] = i; continue; }
+            uint32_t sum = V[f->second].id_qty + q;
+            V[f->second].id_qty = (sum > 3000) ? 3000 : sum;
+            kill.push_back(i);
+        }
+        if (!kill.empty()) {
+            for (auto& sp : sessions) {
+                for (auto& e : sp.second.profile.equipment) {
+                    for (size_t k : kill)
+                        if (e.second.inst_id == V[k].id_inst) {
+                            auto f = first.find(V[k].id_dict);
+                            if (f != first.end()) {
+                                e.second.inst_id = V[f->second].id_inst;
+                                e.second.dict_id = V[f->second].id_dict;
+                            }
+                        }
+                }
+            }
+            std::sort(kill.begin(), kill.end(), std::greater<size_t>());
+            for (size_t k : kill) V.erase(V.begin() + k);
+            g_profile.Save();
+            if (g_items89.BuildPacketBodyFromProfile(V))
+                g_items89.SaveEncrypted("cache/89_TestPlayer_encrypt.bin");
+            printf("[INIT] merged %zu duplicate ammo stacks\n", kill.size());
+        }
+    }
+
+    // чиним сохранённую экипировку после склейки
+    {
+        ProfileBuilder pb;
+        pb.Init("TestPlayer");
+        if (pb.Load()) {
+            auto& V = g_profile.GetItems();
+            size_t fixed = 0;
+            for (auto& e : pb.equipment) {
+                bool found = false;
+                for (const auto& it : V)
+                    if (it.id_inst == e.second.inst_id) { found = true; break; }
+                if (found) continue;
+                for (const auto& it : V)
+                    if (it.id_dict == e.second.dict_id) {
+                        printf("[INIT] equip slot %d: inst 0x%08X -> 0x%08X (dict 0x%04X)\n",
+                               e.first, e.second.inst_id, it.id_inst, it.id_dict);
+                        e.second.inst_id = it.id_inst;
+                        ++fixed;
+                        break;
+                    }
+            }
+            if (fixed) { pb.Save(); printf("[INIT] equipment repaired: %zu slots\n", fixed); }
+        }
+    }
 
     if (!g_itemsB3.LoadWeaponConfigs("base/items_default_weapon.csv")) {
         printf("[-] Weapon configs load failed\n"); return 1;
     }
+
+    modgen::Load("base/modifications.csv", "base/item_mod_masks.csv");
+    wscsv::LoadSlots("base/weapon_slots.csv", g_itemsB3.defaultConfigs);
+    ShopLoadItemInfo("base/items.csv");
+    ShopLoadProgress("base/accounts/TestPlayer/TestPlayer_profile_progress.json");
+    ShopLoadPremium("base/premium_items.csv");
+    ShopLoadEvents("base/event_items.csv");
+    ShopLoadLeague("base/league_items.csv");
+    SR_LoadAmmo("base/weapon_ammo.csv");
+    SR_LoadBaseItems("base/items.csv");
+    IW_LoadAmmoInfo("base/ammo_params.csv", "base/equip_bags.csv");
+
+    SR_LoadDefMods("base/weapon_default_modules.csv");
+    for (const auto& kv : g_defMods) {
+        auto& dst = g_items89.default_weapon_mods[kv.first];
+        if (dst.empty()) dst = kv.second;
+    }
+    printf("[INIT] default_weapon_mods merged: %zu weapons\n",
+           g_items89.default_weapon_mods.size());
+
+    // добираем дефолты оружию, купленному до фикса
+    {
+        auto& V = g_profile.GetItems();
+        uint32_t added = 0;
+        std::vector<ProfileItem> extra;
+        std::vector<size_t> owners;
+        for (size_t wi = 0; wi < V.size(); ++wi) {
+            auto& w = V[wi];
+            if (!w.attachments.empty()) continue;
+            auto dm = g_items89.default_weapon_mods.find(w.id_dict);
+            if (dm == g_items89.default_weapon_mods.end()) continue;
+            for (const auto& b : dm->second) {
+                ProfileItem m;
+                m.id_inst = 0;
+                m.id_dict = b.dict; m.id_camodict = b.dict;
+                m.id_qty = 0xFFFFFFFF; m.id_owner = 0;
+                extra.push_back(m);
+                owners.push_back(wi);
+                w.attachments[b.slot] = (uint32_t)extra.size();   // временный индекс
+                ++added;
+            }
+        }
+        if (added) {
+            uint32_t mx = 0;
+            for (auto& it : V) {
+                uint32_t blk = (it.id_inst >> 8) & 0xFFFF, off = it.id_inst & 0xFF;
+                if (blk >= 0x27 && off >= 0x10) {
+                    uint32_t i = (blk - 0x27) * 240 + (off - 0x10);
+                    if (i >= mx) mx = i + 1;
+                }
+            }
+            for (auto& m : extra) {
+                uint32_t blk = 0x27 + (mx / 240), off = 0x10 + (mx % 240);
+                m.id_inst = (blk << 8) | off; ++mx;
+            }
+            for (size_t wi = 0; wi < V.size(); ++wi)
+                for (auto& a : V[wi].attachments)
+                    if (a.second && a.second <= extra.size())
+                        a.second = extra[a.second - 1].id_inst;
+            for (auto& m : extra) g_defaultModInsts.insert(m.id_inst);
+            V.insert(V.end(), extra.begin(), extra.end());
+            g_profile.Save();
+            printf("[INIT] migration: +%u default modules\n", added);
+        }
+    }
+
+    for (const auto& kv : g_itemsB3.defaultConfigs)
+        BaseSlots()[kv.first] = kv.second.slots;
+    printf("[SLOTS] base slots registered for %zu weapons\n", BaseSlots().size());
+
+    for (const auto& kv : g_weaponAmmo) g_ammoDicts.insert(kv.second);
+    printf("[INIT] known ammo dicts: %zu\n", g_ammoDicts.size());
+
+    // нормализация патронов по ВСЕМ известным типам
+    {
+        uint32_t fixed = 0;
+        for (auto& it : g_profile.GetItems()) {
+            if (!g_ammoDicts.count(it.id_dict)) continue;
+            if (it.id_qty == 0 || it.id_qty == 0xFFFFFFFF) { it.id_qty = 3000; ++fixed; }
+            if (it.id_qty > 3000) { it.id_qty = 3000; ++fixed; }
+        }
+        if (fixed) {
+            g_profile.Save();
+            if (g_items89.BuildPacketBodyFromProfile(g_profile.GetItems()))
+                g_items89.SaveEncrypted("cache/89_TestPlayer_encrypt.bin");
+            printf("[INIT] ammo normalized: %u stacks\n", fixed);
+        }
+    }
+
+    MarkDefaultModules();
+    g_items89.hide_insts = g_defaultModInsts;
+    if (g_items89.BuildPacketBodyFromProfile(g_profile.GetItems()))
+        g_items89.SaveEncrypted("cache/89_TestPlayer_encrypt.bin");
+    ShopSetPriorityFromInventory(g_profile.GetItems());
+
+    mslots::Load("base");
 
     if(!g_modGen.LoadDatabase("base/items_spec_pair_item.csv")) {
         printf("[-] Items mods load failed\n"); return 1;

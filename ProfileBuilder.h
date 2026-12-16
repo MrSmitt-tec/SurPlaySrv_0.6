@@ -7,6 +7,7 @@
 #include <cstring>
 #include <cstdio>
 #include <cstdint>
+#include "ItemWire.h"
 
 #ifdef _WIN32
 #include <direct.h>
@@ -142,63 +143,77 @@ public:
         }
         Save();
     }
-
-    std::vector<uint8_t> Build() {
+    
+        std::vector<uint8_t> Build(const std::vector<ProfileItem>& all) {
+        // ---------- заголовок 181 байт (hdr из шаблона) ----------
         std::vector<uint8_t> d = hdr;
-
-        uint8_t count = (uint8_t)equipment.size();
-        d[58] = count;
-
-        for (int i = 0; i < 23; i++) {
+        d[58] = (uint8_t)equipment.size();          // item_count, уточним в конце
+        for (int i = 0; i < 23; i++) {              // таблица слотов: всё пусто
             int off = 70 + i * 4;
-            d[off] = 0xFF; d[off+1] = 0xFF;
-            d[off+2] = 0x00; d[off+3] = 0x00;
+            d[off] = 0xFF; d[off+1] = 0xFF; d[off+2] = 0; d[off+3] = 0;
         }
 
-        uint8_t idx = 0;
-        uint16_t last_dict = 0;
+        // ---------- подсумки: база + модификаторы надетой брони ----------
+        uint32_t bags = g_ammoBagsBase;
         for (auto& p : equipment) {
-            uint8_t  slot    = p.first;
-            uint16_t dict_id = p.second.dict_id;
-            uint32_t inst_id = p.second.inst_id;
+            auto b = g_equipBags.find(p.second.dict_id);
+            if (b != g_equipBags.end()) bags += (uint32_t)b->second;
+        }
 
-            if (dict_id == 0) continue;
+        // ---------- записи предметов ----------
+        IW w;
+        uint8_t idx = 0;
+        for (auto& p : equipment) {
+            const ProfileItem* it = nullptr;
+            for (const auto& o : all)
+                if (o.id_inst == p.second.inst_id) { it = &o; break; }
 
-            uint8_t sub[20];
-            memset(sub, 0, 20);
-            
-            // ===== КРИТИЧЕСКОЕ ИСПРАВЛЕНИЕ: sub[0] = inst_id =====
-            *(uint32_t*)&sub[0]  = inst_id;   // ← ОБЯЗАТЕЛЬНО inst_id из инвентаря!
-            *(uint32_t*)&sub[4]  = dict_id;
-            *(uint16_t*)&sub[8]  = dict_id;
-            *(uint16_t*)&sub[10] = dict_id;
-            *(uint32_t*)&sub[12] = dict_id;
-            // sub[16..19] = 0
-
-            d.insert(d.end(), sub, sub + 20);
-
-            if (slot < 23) {
-                int off = 70 + slot * 4;
-                d[off] = idx; d[off+1] = 0;
-                d[off+2] = 0; d[off+3] = 0;
+            if (!it) {                              // inst исчез (склейка/продажа)
+                for (const auto& o : all)
+                    if (o.id_dict == p.second.dict_id) { it = &o; break; }
+                if (it)
+                    printf("[87] slot=%u: inst 0x%08X missing, fallback dict 0x%04X -> 0x%08X\n",
+                           p.first, p.second.inst_id, p.second.dict_id, it->id_inst);
+            }
+            if (!it) {
+                printf("[87] slot=%u dict=0x%04X inst=0x%08X NOT FOUND — слот пропущен\n",
+                       p.first, p.second.dict_id, p.second.inst_id);
+                continue;
             }
 
-            last_dict = dict_id;
+            bool isStack = (it->id_qty != 0 && it->id_qty != 0xFFFFFFFF);
+
+            if (isStack) {
+                // ammo-слоты: клиент резолвит предмет по dict_id
+                // (LocalPlayerProfileLite.getItemData: dictId = int(value.itemId))
+                ProfileItem tmp = *it;
+                tmp.id_inst = it->id_dict;
+                WriteItemRecord(w, tmp, all);       // РОВНО один вызов на предмет
+            } else {
+                WriteItemRecord(w, *it, all);
+            }
+
+            if (p.first < 23) {
+                int off = 70 + p.first * 4;
+                d[off]   = idx;                     // индекс записи в массиве
+                d[off+1] = 0;
+                // носимый боезапас = bags / required_bags * clip_size, не больше склада
+                uint16_t cnt = isStack ? IW_CarriedAmmo(it->id_dict, it->id_qty, bags) : 0;
+                d[off+2] = (uint8_t)(cnt & 0xFF);
+                d[off+3] = (uint8_t)(cnt >> 8);
+                printf("[87] slot=%u dict=0x%04X inst=0x%08X idx=%u stack=%d cnt=%u\n",
+                       p.first, it->id_dict, it->id_inst, idx, (int)isStack, cnt);
+            } else {
+                printf("[87] slot=%u dict=0x%04X inst=0x%08X (slot>=23, вне таблицы)\n",
+                       p.first, it->id_dict, it->id_inst);
+            }
             idx++;
-            
-            printf("[Profile] Sub-item: slot=%d, dict=0x%04X, inst=0x%08X\n", 
-                   slot, dict_id, inst_id);
         }
+        d[58] = idx;                                // реальное число записей
 
+        d.insert(d.end(), w.b.begin(), w.b.end());  // записи предметов
         d.insert(d.end(), tail.begin(), tail.end());
-
-        size_t tail_off = 181 + count * 20;
-        if (tail_off + 14 < d.size()) {
-            d[tail_off + 12] = last_dict & 0xFF;
-            d[tail_off + 13] = (last_dict >> 8) & 0xFF;
-        }
-
-        printf("[Profile] Build: %d items, packet=%zu bytes\n", count, d.size());
+        printf("[Profile] Build: %u items, bags=%u, %zu bytes\n", idx, bags, d.size());
         return d;
     }
 };
